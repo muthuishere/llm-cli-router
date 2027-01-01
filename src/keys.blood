@@ -1,0 +1,9 @@
+/// The only place the gateway reads secrets. Replace `load_key` to plug in another key store.
+namespace blood_router
+
+/// The secret called `name`, or `.None` when it is missing or empty.
+fn load_key(name: str) -> Option<str> needs { std.sys.Env } {
+    let found = std.sys.Env.var(name) ?? ""
+    let key = found.trim().clone()
+    if key.is_empty() { .None } else { .Some(key) }
+}

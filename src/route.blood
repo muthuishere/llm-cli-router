@@ -1,0 +1,236 @@
+/// Which provider a model name belongs to, and the one edit made to a request body.
+namespace blood_router
+
+/// One upstream that speaks the OpenAI API under `base`.
+struct Provider {
+    name: str,
+    base: str,
+    key: str,
+    models: Vec<str>,
+    /// False when the provider is listed in the config but was skipped at startup, such as a missing key.
+    available: bool,
+}
+
+/// Everything a request needs. Built once at startup and then only read.
+struct Gateway {
+    key: std.Redacted<str>,
+    providers: Vec<Provider>,
+    /// The finished `/v1/models` reply.
+    models_json: str,
+}
+
+/// Where a request goes: the provider's index, and the model name that provider knows.
+struct Target {
+    provider: u64,
+    model: str,
+}
+
+priv fn find_provider(providers: Vec<Provider>, name: str) -> Option<u64> {
+    for i in 0..providers.len() {
+        if providers[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Picks a provider for `model`, written `provider/model`.
+///
+/// Like OpenRouter, an unknown prefix such as `meta-llama/...` goes to the provider called
+/// `openrouter` with its full name, when there is one.
+fn route(providers: Vec<Provider>, model: str) -> Option<Target> {
+    let slash = model.find("/") catch { NotFound {} => return .None }
+    let prefix = model[0..slash].clone()
+    let rest = model[slash + 1..model.len()].clone()
+    if rest.is_empty() { return .None }
+    if find_provider(providers, prefix) is .Some(i) && providers[i].available {
+        // `openrouter/auto` is itself a model on OpenRouter, so a lone name keeps its prefix there.
+        let keep = prefix == "openrouter" && !rest.contains("/")
+        return .Some(Target { provider: i, model: if keep { model.clone() } else { rest } })
+    }
+    if find_provider(providers, "openrouter") is .Some(i) && providers[i].available {
+        return .Some(Target { provider: i, model: model.clone() })
+    }
+    .None
+}
+
+/// Strips a provider's own prefix from ids it listed itself, so `opencode` serves `grok-4.7`, not
+/// `opencode-go/grok-4.7`. OpenRouter is left alone: its `vendor/model` ids are the model names.
+fn normalize_models(provider: str, move models: Vec<str>) -> Vec<str> {
+    if provider == "openrouter" { return models }
+    let out: Vec<str> = []
+    for m in models {
+        let with_name = "${provider}/"
+        let with_go = "${provider}-go/"
+        if m.starts_with(with_name) {
+            out.push(m[with_name.len()..m.len()].clone())
+        } else if m.starts_with(with_go) {
+            out.push(m[with_go.len()..m.len()].clone())
+        } else {
+            out.push(m.clone())
+        }
+    }
+    out
+}
+
+/// True when `provider/model` or a bare `model` is on the config's exclude list.
+fn model_excluded(excluded: Vec<str>, provider: str, model: str) -> bool {
+    for e in excluded {
+        let slash = e.find("/") catch { NotFound {} => std.u64.MAX }
+        if slash == std.u64.MAX {
+            if e == model { return true }
+        } else if e[0..slash] == provider && e[slash + 1..e.len()] == model {
+            return true
+        }
+    }
+    false
+}
+
+@derive(std.Json)
+struct ProviderRow {
+    id: str,
+    object: str,
+    available: bool,
+    model_count: u64,
+}
+
+@derive(std.Json)
+struct ProviderList {
+    object: str,
+    data: Vec<ProviderRow>,
+}
+
+/// `GET /v1/providers`: every provider in the config, and whether it is ready to serve.
+fn providers_reply(providers: Vec<Provider>) -> str {
+    let data: Vec<ProviderRow> = []
+    for p in providers {
+        data.push(ProviderRow {
+            id: p.name.clone(),
+            object: "provider",
+            available: p.available,
+            model_count: p.models.len(),
+        })
+    }
+    std.json.encode<ProviderList>(ProviderList { object: "list", data })
+}
+
+@derive(std.Json)
+struct EndpointRow {
+    provider_name: str,
+    tag: str,
+    model_id: str,
+    status: u64,
+}
+
+@derive(std.Json)
+struct EndpointModel {
+    id: str,
+    name: str,
+    endpoints: Vec<EndpointRow>,
+}
+
+@derive(std.Json)
+struct EndpointsReply {
+    data: EndpointModel,
+}
+
+/// `GET /v1/models/{provider}/{model}/endpoints`, in OpenRouter's shape.
+/// `.None` when the provider is unknown or was skipped.
+fn endpoints_reply(providers: Vec<Provider>, provider_name: str, model: str) -> Option<str> {
+    if model.is_empty() { return .None }
+    let .Some(i) = find_provider(providers, provider_name) else { return .None }
+    let p = providers[i]
+    if !p.available { return .None }
+    let id = "${p.name}/${model}"
+    let endpoints: Vec<EndpointRow> = [EndpointRow {
+        provider_name: p.name.clone(),
+        tag: p.name.clone(),
+        model_id: id.clone(),
+        status: 0,
+    }]
+    .Some(std.json.encode<EndpointsReply>(EndpointsReply {
+        data: EndpointModel { id, name: model.clone(), endpoints },
+    }))
+}
+
+@derive(std.Json)
+struct ProviderRef {
+    provider: str,
+    id: str,
+    available: bool,
+}
+
+@derive(std.Json)
+struct ModelProviders {
+    model: str,
+    providers: Vec<ProviderRef>,
+}
+
+@derive(std.Json)
+struct ModelProvidersList {
+    object: str,
+    data: Vec<ModelProviders>,
+}
+
+/// `GET /v1/models/providers`: each bare model name with every provider that lists it.
+fn model_providers_reply(providers: Vec<Provider>) -> str {
+    let groups: Vec<ModelProviders> = []
+    for p in providers {
+        if !p.available { continue }
+        for m in p.models {
+            let found: Option<u64> = .None
+            for gi in 0..groups.len() {
+                if groups[gi].model == m { found = .Some(gi) }
+            }
+            if found is .Some(gi) {
+                groups[gi].providers.push(ProviderRef {
+                    provider: p.name.clone(),
+                    id: "${p.name}/${m}",
+                    available: true,
+                })
+            } else {
+                let refs: Vec<ProviderRef> = [ProviderRef {
+                    provider: p.name.clone(),
+                    id: "${p.name}/${m}",
+                    available: true,
+                }]
+                groups.push(ModelProviders { model: m.clone(), providers: refs })
+            }
+        }
+    }
+    std.json.encode<ModelProvidersList>(ModelProvidersList { object: "list", data: groups })
+}
+
+/// Where the top-level `model` value sits in a JSON body.
+struct ModelSpot {
+    start: u64,
+    end: u64,
+    model: str,
+}
+
+/// Finds the one top-level `model` string. `.None` when it is missing, repeated or not text.
+fn find_model(body: [u8]) -> Option<ModelSpot> fails { std.json.Bad } {
+    let found: Option<ModelSpot> = .None
+    let wanted = std.json.KeyNeedle.new("model")
+    let pull = std.json.Pull.new(body)
+    pull.enter_object()?
+    while pull.next_field_key()? is .Some(key) {
+        let is_model = wanted.eq_raw(key)
+        // At most a colon and spaces stand between here and the value.
+        let start = pull.offset()
+        let raw = pull.read_raw()?
+        if !is_model { continue }
+        if found.is_some() || raw[0] != '"' { return .None }
+        while body[start] != '"' { start += 1 }
+        found = .Some(ModelSpot { start, end: start + raw.len(), model: std.json.Cursor.new(raw).as_str()? })
+    }
+    if pull.at_end() { found } else { .None }
+}
+
+/// `body` with only the model name replaced. Every other byte stays as the caller sent it, so tools,
+/// images and options this gateway has never heard of still reach the provider.
+fn with_model(body: [u8], spot: ModelSpot, model: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(body.len() + model.len() + 2)
+    out.push_bytes(body[0..spot.start])
+    out.push_str(std.json.encode<str>(model))
+    out.push_bytes(body[spot.end..body.len()])
+    std.bytes.Bytes.into_vec(move out)
+}

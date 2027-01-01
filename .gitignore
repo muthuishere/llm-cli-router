@@ -1,0 +1,4 @@
+/blood-router
+.blood/
+*.env
+.karya/

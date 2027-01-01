@@ -1,0 +1,113 @@
+namespace blood_router
+
+priv fn provider(name: str) -> Provider {
+    Provider { name: name.clone(), base: "https://example.test/v1", key: "k", models: [], available: true }
+}
+
+priv fn provider_with(name: str, move models: Vec<str>, available: bool) -> Provider {
+    Provider { name: name.clone(), base: "https://example.test/v1", key: "k", models, available }
+}
+
+priv fn routed(providers: Vec<Provider>, model: str) -> str {
+    if route(providers, model) is .Some(t) { "${providers[t.provider].name}:${t.model}" } else { "none" }
+}
+
+test "a known prefix picks its provider" {
+    let ps: Vec<Provider> = [provider("openai"), provider("openrouter")]
+    assert routed(ps, "openai/gpt-x") == "openai:gpt-x"
+    assert routed(ps, "openrouter/meta/llama:free") == "openrouter:meta/llama:free"
+    assert routed(ps, "openrouter/auto") == "openrouter:openrouter/auto"
+    assert routed(ps, "meta/llama") == "openrouter:meta/llama"
+}
+
+test "unroutable names are refused" {
+    let ps: Vec<Provider> = [provider("openai")]
+    assert routed(ps, "gpt-x") == "none"
+    assert routed(ps, "openai/") == "none"
+    assert routed(ps, "meta/llama") == "none"
+}
+
+priv fn swapped(body: str) -> str {
+    let bytes = std.bytes.of_str(body)
+    try {
+        let .Some(spot) = find_model(bytes)? else { return "none" }
+        std.text.from_utf8(with_model(bytes, spot, "new"))?
+    } catch {
+        std.json.Bad { .. } => "bad",
+        Malformed { .. } => "utf8",
+    }
+}
+
+test "only the top-level model changes" {
+    assert swapped("{ \"tools\":[{\"model\":\"keep\"}], \"model\" : \"a/b\" ,\"x\":1.50}") == "{ \"tools\":[{\"model\":\"keep\"}], \"model\" : \"new\" ,\"x\":1.50}"
+    assert swapped("{\"model\":\"a\\/b\"}") == "{\"model\":\"new\"}"
+}
+
+test "missing, repeated, non-text and broken models are refused" {
+    assert swapped("{\"x\":1}") == "none"
+    assert swapped("{\"model\":\"a/b\",\"model\":\"c/d\"}") == "none"
+    assert swapped("{\"model\":5}") == "none"
+    assert swapped("{\"model\":") == "bad"
+    assert swapped("[1]") == "bad"
+    assert swapped("{\"model\":\"a/b\"} extra") == "none"
+}
+
+test "spacing and escaped keys do not hide the model" {
+    assert swapped("{\n  \"model\"\n :\t \"a/b\"\n}") == "{\n  \"model\"\n :\t \"new\"\n}"
+    assert swapped("{\"mod\\u0065l\":\"a/b\"}") == "{\"mod\\u0065l\":\"new\"}"
+}
+
+test "listed model ids lose the provider's own prefix, except openrouter" {
+    let zen: Vec<str> = ["opencode-go/grok-4.7", "plain"]
+    assert normalize_models("opencode", move zen) == ["grok-4.7", "plain"]
+    let or: Vec<str> = ["anthropic/claude-sonnet-5-5", "x/y"]
+    assert normalize_models("openrouter", move or) == ["anthropic/claude-sonnet-5-5", "x/y"]
+}
+
+test "exclude models by provider/model or by bare model" {
+    let excluded: Vec<str> = ["grok/grok-4.6", "deepseek-v4.1-flash"]
+    assert model_excluded(excluded, "grok", "grok-4.6")
+    assert model_excluded(excluded, "opencode", "deepseek-v4.1-flash")
+    assert !model_excluded(excluded, "opencode", "grok-4.6")
+    assert !model_excluded(excluded, "grok", "grok-4.7")
+}
+
+test "a skipped provider is not routable" {
+    let ps: Vec<Provider> = [provider_with("openai", [], false), provider_with("openrouter", [], true)]
+    assert routed(ps, "openai/gpt-x") == "openrouter:openai/gpt-x"
+    let only: Vec<Provider> = [provider_with("openai", [], false)]
+    assert routed(only, "openai/gpt-x") == "none"
+}
+
+test "providers reply shows ready and skipped providers" {
+    let claude_models: Vec<str> = ["claude-sonnet-5-5", "claude-opus-5-5"]
+    let ps: Vec<Provider> = [provider_with("claude", move claude_models, true), provider_with("openai", [], false)]
+    let reply = providers_reply(ps)
+    assert reply.contains("{\"id\":\"claude\",\"object\":\"provider\",\"available\":true,\"model_count\":2}")
+    assert reply.contains("{\"id\":\"openai\",\"object\":\"provider\",\"available\":false,\"model_count\":0}")
+}
+
+test "endpoints reply uses OpenRouter's shape" {
+    let opencode_models: Vec<str> = ["grok-4.7"]
+    let ps: Vec<Provider> = [provider_with("opencode", move opencode_models, true), provider_with("openai", [], false)]
+    let reply = endpoints_reply(ps, "opencode", "grok-4.7") ?? ""
+    assert reply.contains("\"data\":{\"id\":\"opencode/grok-4.7\",\"name\":\"grok-4.7\",\"endpoints\":[{\"provider_name\":\"opencode\",\"tag\":\"opencode\",\"model_id\":\"opencode/grok-4.7\",\"status\":0}]}")
+    assert endpoints_reply(ps, "nope", "grok-4.7").is_none()
+    assert endpoints_reply(ps, "openai", "gpt-x").is_none()
+    assert endpoints_reply(ps, "opencode", "").is_none()
+}
+
+test "models group every provider that offers them" {
+    let grok_models: Vec<str> = ["grok-4.7", "grok-4.6"]
+    let zen_models: Vec<str> = ["grok-4.7", "kimi-k3"]
+    let dead_models: Vec<str> = ["grok-4.7"]
+    let ps: Vec<Provider> = [
+        provider_with("grok", move grok_models, true),
+        provider_with("opencode", move zen_models, true),
+        provider_with("openai", move dead_models, false),
+    ]
+    let reply = model_providers_reply(ps)
+    assert reply.contains("{\"model\":\"grok-4.7\",\"providers\":[{\"provider\":\"grok\",\"id\":\"grok/grok-4.7\",\"available\":true},{\"provider\":\"opencode\",\"id\":\"opencode/grok-4.7\",\"available\":true}]}")
+    assert reply.contains("{\"model\":\"kimi-k3\",\"providers\":[{\"provider\":\"opencode\",\"id\":\"opencode/kimi-k3\",\"available\":true}]}")
+    assert !reply.contains("openai")
+}
