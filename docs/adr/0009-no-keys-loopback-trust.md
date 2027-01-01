@@ -38,4 +38,6 @@ logins.
 - Removing `api_key_env` and the caller key simplifies config, page, errors and
   tests: there are no 401 paths and no keys to redact from logs.
 - Publishing the repo or binding a public interface still requires a new ADR
-  with HTTPS, per-person keys and limits.
+  with HTTPS, per-person keys and limits. (Amended by 0010: the source repo and
+  docs are public and Pages-hosted; binding a public interface still requires
+  HTTPS, per-person keys and limits.)

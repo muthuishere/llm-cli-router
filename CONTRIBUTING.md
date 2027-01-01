@@ -34,7 +34,7 @@ python3 tests/decompile_chain.py ./llm-cli-router     # router -> four Node CLI 
 - The npm package ships the macOS arm64 binary inside the tarball (`package.json` sets `os: darwin`, `cpu: arm64`); `npm/bin/llm-cli-router.js` launches it. Nothing is downloaded on install.
 - First publish is manual, because npm only accepts a Trusted Publisher for a package that already exists: follow the `npm-onboarding` skill (`npm-onboard.sh check --dir .`, then in an owner terminal `npm-onboard.sh first --dir . --version 0.0.1 --yes`, which publishes by hand and runs `npm trust github llm-cli-router --file release.yml --repo muthuishere/llm-cli-router --allow-publish`). The owner runs that once because npm itself asks for sign-in and 2FA; no npm token is stored or borrowed. Then `gh workflow run release.yml -f tag=v0.1.0` publishes through OIDC with provenance.
 - Run `blood check`, `blood lint` and `blood test` before pushing. `v0.1.0` is tagged and its GitHub release has the darwin-arm64 binary and `SHA256SUMS.txt`; the npm publish step still needs the first manual publish above.
-- No `LICENSE` file exists yet; add one before a public npm release. A private GitHub repo can still publish via OIDC, but npm provenance attestation requires the repo to be public.
+- Licensed MIT (`LICENSE`); the source repository and docs (GitHub Pages from `/docs`) are public. Run `./deploy.sh` for the repeatable check/build/release/Pages/npm onboarding flow; `SKIP_NPM=1 ./deploy.sh` skips the interactive npm first publish.
 
 ## Adding a provider, route, or config change
 

@@ -2,6 +2,7 @@
   "name": "llm-cli-router",
   "version": "0.1.0",
   "description": "OpenRouter-style gateway in one executable for OpenAI-compatible providers and local AI CLI clients",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/muthuishere/llm-cli-router.git"

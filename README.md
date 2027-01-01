@@ -1,6 +1,6 @@
 # llm-cli-router
 
-An OpenRouter-style gateway in one Blood executable. One loopback address in front of the local AI CLI logins (Claude, Devin, OpenCode, Grok). It holds the native provider protocols itself: there is no Node or `.mjs` at runtime, no external `--serve` client process, no provider API key and no caller API key. What it must do is in [SPEC.md](SPEC.md); what it is, what it is not and why are in [docs/adr](docs/adr/README.md). Current status is in [HANDOVER.md](HANDOVER.md).
+An OpenRouter-style gateway in one Blood executable. One loopback address in front of the local AI CLI logins (Claude, Devin, OpenCode, Grok). It holds the native provider protocols itself: there is no Node or `.mjs` at runtime, no external `--serve` client process, no provider API key and no caller API key. Docs site: <https://muthuishere.github.io/llm-cli-router/>. What it must do is in [SPEC.md](SPEC.md); what it is, what it is not and why are in [docs/adr](docs/adr/README.md). Current status is in [HANDOVER.md](HANDOVER.md).
 
 **Before you use it:** this tool sends requests through AI subscriptions logged in to CLI and desktop apps. Anthropic explicitly does not permit routing Claude Free, Pro, Max or Ultra subscription credentials through third-party tools ([Claude Code legal and compliance](https://code.claude.com/docs/en/legal-and-compliance)), so a Claude account used this way can be limited, suspended or banned. Other providers have their own terms that may also restrict this use; check each one. Read [TERMS.md](TERMS.md) and [PRIVACY.md](PRIVACY.md), and accept that risk. The software comes with no warranty.
 
@@ -80,6 +80,10 @@ The tests are Blood tests in `src/*_tests.blood`: routing and model swap, catalo
 - [docs/adr](docs/adr/README.md) — architecture decisions
 - [CONTRIBUTING.md](CONTRIBUTING.md) — setup, tests, adding providers, conventions
 - [TERMS.md](TERMS.md) and [PRIVACY.md](PRIVACY.md) — legal terms and data handling
+
+## Deploy
+
+`./deploy.sh` runs the repeatable flow: `blood pkg fetch/check/lint/test/build`, npm package staging and smoke test, making the repo public, enabling GitHub Pages from `/docs`, npm onboarding via the `npm-onboarding` skill, tag/release workflow and npm verification. Set `SKIP_NPM=1` to run everything except the interactive first npm publish. The docs site is https://muthuishere.github.io/llm-cli-router/ .
 
 ## Limits
 Blood is pre-alpha, and its bindings to the AWS-LC TLS library are unaudited. Providers must support TLS 1.3. The gateway itself serves plain HTTP on loopback: keep it on loopback (`network: false`). Before any public address, it needs HTTPS in front, per-person keys and spending limits (ADR 0009); there are no usage limits today, so leave it on this machine.

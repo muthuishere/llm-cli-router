@@ -11,5 +11,6 @@
 | [0007](0007-config-excludes-and-model-cache.md) | One config file, excludes, and a day-long model cache |
 | [0008](0008-native-cli-providers.md) | The CLI clients live inside the router, written in Blood |
 | [0009](0009-no-keys-loopback-trust.md) | No keys: loopback trust, local CLI logins only |
+| [0010](0010-public-repo-and-github-pages.md) | Public repository and GitHub Pages (gateway stays loopback) |
 
 To change a decision, add a new ADR and mark the old one as replaced.
