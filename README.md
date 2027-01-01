@@ -81,6 +81,34 @@ The tests are Blood tests in `src/*_tests.blood`: routing and model swap, catalo
 - [CONTRIBUTING.md](CONTRIBUTING.md) — setup, tests, adding providers, conventions
 - [TERMS.md](TERMS.md) and [PRIVACY.md](PRIVACY.md) — legal terms and data handling
 
+
+## Run as a macOS service and use from Karya
+
+`scripts/install-macos-service.sh` installs `~/.local/bin/llm-cli-router` as a per-user LaunchAgent (`com.muthuishere.llm-cli-router`): it starts at login, restarts if it exits, writes logs to `~/Library/Logs/llm-cli-router*.log`, and includes the local `CLAUDE_CONFIG_DIR` when set. The router stays on loopback.
+
+```sh
+scripts/install-macos-service.sh
+curl -s http://127.0.0.1:4141/v1/providers
+```
+
+Register the running router as a Karya provider (no key; Karya writes `~/.config/karya/providers.yaml`):
+
+```sh
+karya connect llm-cli-router -no-key -url http://127.0.0.1:4141/v1 \
+  -model opencode/deepseek-v4.1-flash \
+  -model devin/swe-2-flash-medium \
+  -model claude/claude-haiku-5-5 \
+  -model grok/grok-4.7
+```
+
+To make the free model the default for Karya, set:
+
+```yaml
+model: llm-cli-router/devin/swe-2-flash-medium
+```
+
+`karya connect` writes `noKey: true`; Karya's `providers test` command currently rejects `noKey` local providers, but `karya -p "..."` uses the provider correctly (verified).
+
 ## Deploy
 
 `./deploy.sh` runs the repeatable flow: `blood pkg fetch/check/lint/test/build`, npm package staging and smoke test, making the repo public, enabling GitHub Pages from `/docs`, npm onboarding via the `npm-onboarding` skill, tag/release workflow and npm verification. Set `SKIP_NPM=1` to run everything except the interactive first npm publish. The docs site is https://muthuishere.github.io/llm-cli-router/ .
