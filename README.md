@@ -17,9 +17,9 @@ D=~/muthu/deemwarworkspace/decompile
 node $D/claudefinder/claude-direct-client.mjs --serve 8799
 node $D/opencodefinder/opencode-direct-client.mjs --serve 8786
 node $D/grokfinder/grok-direct-client.mjs --serve 8789
-node $D/devinfinder/devin-direct-client.mjs --model gpt-6-sol-medium --serve 8788
+node $D/devinfinder/devin-direct-client.mjs --serve 8788
 ```
-Then `claude/claude-sonnet-5-5`, `opencode/deepseek-v4.1-flash`, `grok/grok-4.7`, `devin/gpt-6-sol-medium` all work through the router. The devin client's `--serve` currently needs `--model` until its defaultModel shadowing bug is fixed.
+Then `claude/claude-sonnet-5-5`, `opencode/deepseek-v4.1-flash`, `grok/grok-4.7`, `devin/gpt-6-sol-medium` all work through the router.
 
 Notes from the clients' author:
 - `tool_calls` come back in one terminal chunk, not as incremental argument fragments; no reasoning field is forwarded; devin usage is always zeros; session headers only matter for opencode.

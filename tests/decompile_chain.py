@@ -137,12 +137,8 @@ try:
         elif name == "devin":
             env.update({"WINDSURF_API_KEY": key, "WINDSURF_API_SERVER_URL": fake_url,
                         "DEVIN_DIRECT_SESSION_DIR": os.path.join(tmp, "devin-sessions")})
-        # devin's --serve needs an explicit --model until its defaultModel shadowing bug is fixed.
-        args = ["node", os.path.join(DECOMPILE, rel)]
-        if name == "devin":
-            args += ["--model", model]
-        args += ["--serve", str(cport)]
-        p = subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        p = subprocess.Popen(["node", os.path.join(DECOMPILE, rel), "--serve", str(cport)], env=env,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         procs.append(p)
         check(name + " client --serve is up", wait_http(cport, "/v1/models"), "see process log")
         providers.append({"name": name, "base_url": "http://127.0.0.1:%d/v1" % cport, "models": [model]})

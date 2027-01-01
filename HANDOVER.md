@@ -46,8 +46,8 @@ Open http://127.0.0.1:4141.
 1. Owner: replace `load_key` with your own key loading.
 2. Make one small real call to claude, devin and grok (opencode is already proven live).
 3. Owner to decide whether the repo is public and whether it gets a public address. Before any public address: HTTPS in front, per-person keys and spending limits (ADR 0005).
-4. Optional: refresh the opencode client's free-model list with the decompile agent; fix `devin-direct-client.mjs:683` (`defaultModel` parameter shadows the function, so `--serve` needs `--model`).
-5. Optional: a provider concurrency cap, and a serialized first-call/refresh for the clients' single-use OAuth refresh tokens.
+4. Optional: refresh the opencode client's free-model list with the decompile agent (the devin `--serve` defaultModel shadowing bug was fixed by decompile and the chain test now starts it without `--model`).
+5. Optional: a provider concurrency cap in the router, or a refresh mutex in the clients, for their single-use OAuth refresh tokens.
 
 ## Good to know about Blood
 - Every route needs its own number, even for an alias of the same endpoint. That is why `ALIAS` exists.
