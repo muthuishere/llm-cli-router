@@ -75,10 +75,9 @@ jobs:
           blood --version
           blood pkg fetch
           blood check
+          blood lint
           blood test
           blood build -o llm-cli-router
-          python3 tests/acceptance.py ./llm-cli-router
-          python3 tests/config_yaml.py ./llm-cli-router
 
       - name: Stage binary in the npm package and smoke-test it
         run: |

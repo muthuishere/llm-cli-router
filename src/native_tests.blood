@@ -283,3 +283,24 @@ test "native fake upstream: devin connect envelope returns OpenAI shape" {
         assert out.contains("\"total_tokens\":0")
     }
 }
+
+test "multi-turn tool result reaches OpenCode and Grok request bodies" {
+    let body = nt_parse("{\"model\":\"x\",\"messages\":[{\"role\":\"user\",\"content\":\"6*7?\"},{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"mul\",\"arguments\":\"{\\\"a\\\":6,\\\"b\\\":7}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"call_1\",\"content\":\"42\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"mul\",\"description\":\"d\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}]}")?
+    let oc = opencode_chat_body(body, "deepseek-v4.1-flash")
+    let ocj = nt_parse(oc)?
+    assert nlen(ocj, "messages") == 3
+    let tool_msg = nat(np(ocj, "messages") ?? ocj, 2) ?? ocj
+    assert nstr(tool_msg, "role") == "tool"
+    assert nstr(tool_msg, "tool_call_id") == "call_1"
+    assert nstr(tool_msg, "content") == "42"
+    let us = responses_body(body, "grok-4.7", false)
+    let usj = nt_parse(us)?
+    let input = np(usj, "input") ?? usj
+    assert std.json.Value.len(input) == 3
+    assert nstr(nat(input, 0) ?? input, "type") == "message"
+    assert nstr(nat(input, 1) ?? input, "type") == "function_call"
+    assert nstr(nat(input, 1) ?? input, "call_id") == "call_1"
+    assert nstr(nat(input, 2) ?? input, "type") == "function_call_output"
+    assert nstr(nat(input, 2) ?? input, "call_id") == "call_1"
+    assert nstr(nat(input, 2) ?? input, "output") == "42"
+}

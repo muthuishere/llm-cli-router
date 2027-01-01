@@ -34,15 +34,7 @@ providers:
   - name: devin
     kind: devin
     models:
-      - gpt-6-sol-medium
-      - gpt-6-2-sol-medium
-      - gpt-6-2-astra-medium
-      - swe-2-1-medium
-      - swe-2-high
-      - swe-2-flash-max
-      - sonnet-5-5-medium
-      - opus-5-5-medium
-      - fable-5-2-medium
+      - swe-2-flash-medium     # free model only
 
   # opencode uses its built-in model table; grok reads its /models catalogue at
   # startup and caches it for a day in ~/.cache/llmclirouter/ (falling back to

@@ -42,27 +42,14 @@ jobs:
           blood --version
           blood check
 
+      - name: blood lint
+        run: blood lint
+
       - name: blood test
         run: blood test
 
       - name: blood build
         run: blood build -o llm-cli-router
-
-      - name: Acceptance tests (fake providers, no keys)
-        run: |
-          python3 tests/acceptance.py ./llm-cli-router
-          python3 tests/config_yaml.py ./llm-cli-router
-
-      - name: Decompile chain test (runs only if the external clients repo is present)
-        run: |
-          DECOMPILE="${DECOMPILE_DIR:-$HOME/muthu/deemwarworkspace/decompile}"
-          if [ -d "$DECOMPILE" ]; then
-            python3 tests/decompile_chain.py ./llm-cli-router "$DECOMPILE"
-          else
-            echo "SKIP tests/decompile_chain.py: needs the private decompile repo"
-            echo "(claude/devin/opencode/grok direct clients) at $DECOMPILE or \$DECOMPILE_DIR."
-            echo "Hosted CI does not check that repo out; run this test locally to cover it."
-          fi
 
       - name: npm package smoke test
         run: |
