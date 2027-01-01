@@ -191,6 +191,7 @@
       <a href="#providers">Providers</a>
       <a href="#config">Config</a>
       <a href="#docs">Docs</a>
+      <a href="https://blood-lang.org">Blood</a>
       <a href="https://github.com/muthuishere/llm-cli-router">GitHub</a>
       <button class="icon-btn" id="theme" type="button" aria-label="Toggle color theme" title="Toggle color theme">
         <svg class="sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M2 12h2m16 0h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
@@ -210,6 +211,7 @@
         <div class="cta">
           <a class="btn primary" href="#install">Install in a minute</a>
           <a class="btn" href="#endpoint">Open the API</a>
+          <a class="btn" href="#source">Build with Blood</a>
         </div>
         <ul class="hero-points">
           <li>Base URL <code>http://127.0.0.1:4141/v1</code></li>
@@ -273,6 +275,21 @@ chmod +x llm-cli-router
         <div class="step"><span class="n">1</span><h3>Start the router</h3><p>It reads <code>~/.config/llmclirouter/config.yaml</code> (else <code>./config.yaml</code>) and listens on loopback at <code>127.0.0.1:4141</code>.</p></div>
         <div class="step"><span class="n">2</span><h3>Open the connect page</h3><p>Visit <code>http://127.0.0.1:4141</code> for copy-ready examples. A provider without a local login is skipped as <code>available: false</code>.</p></div>
         <div class="step"><span class="n">3</span><h3>Point your client</h3><p>Set any OpenAI client's base URL to <code>http://127.0.0.1:4141/v1</code>, use any placeholder key and a model id like <code>opencode/deepseek-v4.1-flash</code>.</p></div>
+      </div>
+      <div id="source" style="margin-top:32px;">
+        <h3>Build with Blood</h3>
+        <p class="side-note" style="margin:0 0 12px;">From source with <a href="https://blood-lang.org">Blood</a> 0.0.30 — no other runtime or package manager:</p>
+        <div class="code-wrap">
+          <button class="copy" type="button">Copy</button>
+          <pre>git clone https://github.com/muthuishere/llm-cli-router
+cd llm-cli-router
+blood pkg fetch
+blood check
+blood test
+blood build -o llm-cli-router
+./llm-cli-router</pre>
+        </div>
+        <p class="side-note">The whole gateway — native protocols, translation, credential reading and tests — is Blood source in <code>src/</code>.</p>
       </div>
     </div>
   </section>
@@ -469,6 +486,7 @@ providers:
         <a class="doc-link" href="https://github.com/muthuishere/llm-cli-router/tree/main/docs/adr"><strong>ADRs</strong><span>Why it is built this way</span></a>
         <a class="doc-link" href="https://github.com/muthuishere/llm-cli-router/blob/main/CONTRIBUTING.md"><strong>CONTRIBUTING</strong><span>Tests, conventions, release</span></a>
         <a class="doc-link" href="https://github.com/muthuishere/llm-cli-router"><strong>Source</strong><span>github.com/muthuishere/llm-cli-router</span></a>
+        <a class="doc-link" href="https://blood-lang.org"><strong>Blood</strong><span>The language this gateway is built with</span></a>
       </div>
     </div>
   </section>
@@ -485,7 +503,7 @@ providers:
 
 <footer>
   <div class="wrap">
-    <span><a href="https://github.com/muthuishere/llm-cli-router">github.com/muthuishere/llm-cli-router</a> · MIT licensed</span>
+    <span><a href="https://github.com/muthuishere/llm-cli-router">github.com/muthuishere/llm-cli-router</a> · MIT licensed · <a href="https://blood-lang.org">Build with Blood</a></span>
     <span>OpenAI · Responses · Claude · Gemini compatible · fastest in the world</span>
   </div>
 </footer>
