@@ -10,12 +10,11 @@ It fronts the four local AI CLI providers (Claude, Devin, OpenCode, Grok) native
 ## Tested on 2027-01-01
 - `blood check`, `blood lint` (0 findings) and `blood test` (37 tests) cover router behaviour in `src/*_tests.blood`: routing and model swap, catalog replies, YAML config, excludes and the 24-hour model cache, streaming and tool calls, translation for all four native providers and fake-upstream calls for Claude, OpenCode, Grok and Devin. The old Python test files are removed.
 - Live calls through the built router with the real local logins: `opencode/deepseek-v4.1-flash`, `claude/claude-sonnet-5-5`, `grok/grok-4.7` and `devin/swe-2-flash-medium` (the only Devin model in `config.yaml`, free) all answered `ok`.
-- Live multi-turn tool-call test on the small free model `devin/swe-2-flash-medium` (non-stream and stream): turn 1 returned `tool_calls` (`mul` with `{"a":6,"b":7}`), turn 2 with the `tool` result returned `42`. `opencode/deepseek-v4.1-flash` also passed a non-stream multi-turn `add` tool call and returned `4`.
+- Live multi-turn tool-call tests passed on all four providers: `devin/swe-2-flash-medium` (non-stream and stream; `mul` 6*7 -> tool result -> `42`), `opencode/deepseek-v4.1-flash` (`add` 2+2 -> `4`), `claude/claude-haiku-5-5` (`add` 2+3 -> `5`), and `grok/grok-4.7` (`add` 2+3 -> `5`).
 - Earlier end-to-end checks with fake upstreams stood: byte-exact passthrough for OpenAI-native providers, tool calls, streaming, wrong-input errors, catalog endpoints, no-key loopback access, and each CLI provider's path, bare model name and local credential with no caller key.
 - Reference-client caveats still apply: streamed tool calls arrive in one terminal chunk, no reasoning field is forwarded, Devin usage is always zeros, session headers matter only for opencode, Claude OAuth calls consume the subscription and the router adds the billing block itself (do not replace `system[0]`), and a stray provider API-key env var overrides the subscription login.
 
 ## Not tested
-- Live multi-turn tool calls on Claude and Grok (fake-upstream tool translation is covered by `src/native_tests.blood`).
 - Automatic token refresh: credentials are read from the local CLI stores and refresh tokens are kept, but the router does not refresh an expired token yet.
 - `"network": true`, Linux, running for days.
 
