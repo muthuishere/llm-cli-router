@@ -1,0 +1,285 @@
+namespace llm_cli_router
+
+priv fn nt_parse(text: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(text)?
+}
+
+priv fn nt_provider(kind: str, base: str, key: str, auth: str) -> Provider {
+    Provider {
+        name: kind.clone(), base: base.clone(), key: key.clone(), models: [], available: true,
+        kind: kind.clone(), auth: auth.clone(),
+    }
+}
+
+test "claude request: system attribution, tools, tool result merge and max_tokens" {
+    let body = nt_parse("{\"model\":\"claude/claude-sonnet-5-5\",\"max_tokens\":50,\"temperature\":0.2,\"messages\":[{\"role\":\"system\",\"content\":\"be brief\"},{\"role\":\"user\",\"content\":\"weather?\"},{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Chennai\\\"}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"31C\"},{\"role\":\"tool\",\"tool_call_id\":\"c2\",\"content\":\"humid\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"w\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}],\"tool_choice\":\"auto\"}")?
+    let out = claude_body_from_openai(body, "claude-sonnet-5-5", true)
+    let req = nt_parse(out)?
+    assert nstr(req, "model") == "claude-sonnet-5-5"
+    assert nu64_def(req, "max_tokens", 0) == 50
+    assert nstr(req, "system").starts_with("x-anthropic-billing-header:")
+    assert nstr(req, "system").contains("be brief")
+    assert !nbool(req, "stream")
+    assert nlen(req, "messages") == 3
+    assert nstr(nat(np(req, "messages") ?? req, 2) ?? req, "role") == "user"
+    let last = nat(np(req, "messages") ?? req, 2) ?? req
+    let content = np(last, "content") ?? last
+    assert std.json.Value.len(content) == 2
+    assert nstr(nat(content, 0) ?? content, "type") == "tool_result"
+    assert nstr(nat(content, 0) ?? content, "tool_use_id") == "c1"
+    assert nstr(nat(content, 1) ?? content, "tool_use_id") == "c2"
+    assert nlen(req, "tools") == 1
+    assert nstr(nat(np(req, "tools") ?? req, 0) ?? req, "name") == "get_weather"
+}
+
+test "claude response: text, tool_use, usage and stop reason" {
+    let text = "{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"stop_reason\":\"tool_use\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"},{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"get_weather\",\"input\":{\"city\":\"Chennai\"}}],\"usage\":{\"input_tokens\":12,\"output_tokens\":7}}"
+    let r = claude_parse_message(text)
+    assert r.id == "msg_1"
+    assert r.text == "hi"
+    assert r.calls.len() == 1
+    assert r.calls[0].id == "t1"
+    assert r.calls[0].name == "get_weather"
+    assert r.calls[0].args == "{\"city\":\"Chennai\"}"
+    assert r.prompt == 12
+    assert r.completion == 7
+    assert nresult_finish(r.clone()) == "tool_calls"
+    let reply = openai_chat_reply(r.clone(), "claude/claude-sonnet-5-5", 0)
+    assert reply.contains("\"object\":\"chat.completion\"")
+    assert reply.contains("\"tool_calls\"")
+    assert reply.contains("\"total_tokens\":19")
+    let sse = openai_chat_sse(r, "claude/claude-sonnet-5-5", 0, true)
+    assert sse.contains("data: [DONE]")
+    assert sse.contains("\"role\":\"assistant\"")
+    assert sse.contains("\"tool_calls\"")
+    assert sse.contains("\"usage\"")
+}
+
+test "opencode protocol table and chat/responses/messages/google translation" {
+    assert opencode_protocol("deepseek-v4.1-flash") == "chat"
+    assert opencode_protocol("gpt-6-luna") == "responses"
+    assert opencode_protocol("qwen3.8-flash") == "messages"
+    assert opencode_protocol("gemini-4-argon") == "google"
+    assert opencode_protocol("minimax-m3.1-flash") == "chat"
+    assert opencode_protocol("minimax-m3") == "messages"
+    assert opencode_protocol("gpt-x") == "responses"
+    assert opencode_protocol("claude-x") == "messages"
+    assert opencode_protocol("muse-spark-x") == "responses"
+    assert opencode_protocol("whatever") == "chat"
+    assert native_default_models("opencode").len() == 40
+    let body = nt_parse("{\"model\":\"opencode/deepseek-v4.1-flash\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":30,\"stream\":true,\"stream_options\":{\"include_usage\":true},\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"description\":\"d\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}]}")?
+    let chat = opencode_chat_body(body, "deepseek-v4.1-flash")
+    let cj = nt_parse(chat)?
+    assert nstr(cj, "model") == "deepseek-v4.1-flash"
+    assert !nbool(cj, "stream")
+    assert nu64_def(cj, "max_tokens", 0) == 30
+    assert nlen(cj, "messages") == 1
+    let resp = responses_body(body, "deepseek-v4.1-flash", true)
+    let rj = nt_parse(resp)?
+    assert !nbool(rj, "stream")
+    assert nlen(rj, "tools") == 1
+    assert nbool(nat(np(rj, "tools") ?? rj, 0) ?? rj, "strict") == false
+    let msg = claude_body_from_openai(body, "deepseek-v4.1-flash", false)
+    assert nstr(nt_parse(msg)?, "system").is_empty()
+    let google = google_body(body)
+    let gj = nt_parse(google)?
+    assert nlen(gj, "contents") == 1
+    assert nstr(nat(np(nat(np(gj, "tools") ?? gj, 0) ?? gj, "functionDeclarations") ?? gj, 0) ?? gj, "name") == "f"
+    let parsed = parse_google_text("{\"responseId\":\"r1\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"},{\"functionCall\":{\"name\":\"f\",\"args\":{\"a\":1}}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":4,\"candidatesTokenCount\":2}}")
+    assert parsed.text == "ok"
+    assert parsed.calls.len() == 1
+    assert parsed.calls[0].name == "f"
+    assert parsed.prompt == 4
+    assert parsed.completion == 2
+    assert nresult_finish(parsed) == "tool_calls"
+}
+
+test "opencode chat and responses replies parse tool calls and usage" {
+    let chat = "{ \"id\":\"c1\", \"model\":\"x\", \"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"hello\",\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":1}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":3}}"
+    let r = parse_openai_chat(chat)
+    assert r.id == "c1"
+    assert r.text == "hello"
+    assert r.calls.len() == 1
+    assert r.calls[0].args == "{\"q\":1}"
+    assert r.prompt == 5
+    assert r.completion == 3
+    assert nresult_finish(r) == "tool_calls"
+    let resp = "{\"id\":\"resp_1\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]},{\"type\":\"function_call\",\"call_id\":\"fc1\",\"name\":\"f\",\"arguments\":\"{}\"}],\"usage\":{\"input_tokens\":8,\"output_tokens\":4}}"
+    let r2 = parse_responses_text(resp)
+    assert r2.id == "resp_1"
+    assert r2.text == "done"
+    assert r2.calls.len() == 1
+    assert r2.calls[0].id == "fc1"
+    assert r2.prompt == 8
+    assert r2.completion == 4
+}
+
+test "grok responses body mirrors the CLI headers and input shape" {
+    let body = nt_parse("{\"model\":\"grok/grok-4.7\",\"messages\":[{\"role\":\"system\",\"content\":\"sys\"},{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"t1\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"t1\",\"content\":\"42\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"description\":\"d\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}],\"max_tokens\":64,\"temperature\":0.5}")?
+    let out = responses_body(body, "grok-4.7", false)
+    let r = nt_parse(out)?
+    assert nstr(r, "model") == "grok-4.7"
+    assert nstr(r, "instructions") == "sys"
+    assert !nbool(r, "stream")
+    assert nu64_def(r, "max_output_tokens", 0) == 64
+    assert nlen(r, "tools") == 1
+    assert nbool(r, "parallel_tool_calls")
+    let input = np(r, "input") ?? r
+    assert std.json.Value.len(input) == 3
+    assert nstr(nat(input, 0) ?? input, "type") == "message"
+    assert nstr(nat(input, 1) ?? input, "type") == "function_call"
+    assert nstr(nat(input, 2) ?? input, "type") == "function_call_output"
+    assert nstr(nat(input, 2) ?? input, "call_id") == "t1"
+    let err = parse_responses_text("{\"error\":{\"message\":\"bad token\"}}")
+    assert err.err == "bad token"
+    let ok = parse_responses_text("{\"error\":null,\"id\":\"r\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"hi\"}]}]}")
+    assert ok.err.is_empty()
+    assert ok.text == "hi"
+}
+
+test "devin protobuf request has metadata, model, completion doubles and tools" {
+    let body = nt_parse("{\"model\":\"devin/gpt-6-sol-medium\",\"messages\":[{\"role\":\"system\",\"content\":\"sys\"},{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":\"yo\",\"tool_calls\":[{\"id\":\"t1\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"t1\",\"content\":\"ok\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"description\":\"d\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}],\"max_tokens\":99,\"temperature\":0.5,\"top_p\":0.8}")?
+    let buf = devin_build_body(body, "gpt-6-sol-medium", "wkey")
+    let fields = pb_decode(buf)
+    let meta = pb_decode(pb_first_bytes(fields.clone(), 1))
+    assert pb_first_str(meta.clone(), 1) == "devin-cli"
+    assert pb_first_str(meta.clone(), 2) == "3000.16.16"
+    assert pb_first_str(meta.clone(), 3) == "wkey"
+    assert pb_first_str(meta.clone(), 5) == "darwin"
+    assert pb_first_str(meta.clone(), 7) == "3000.16.16"
+    assert pb_first_str(meta.clone(), 12) == "chisel"
+    assert pb_first_str(meta.clone(), 28) == "chisel"
+    assert pb_first_str(fields.clone(), 2) == "sys"
+    let msgs: u64 = 0
+    for f in fields.clone() {
+        if f.field == 3 { msgs += 1 }
+    }
+    assert msgs == 3
+    let cc = pb_decode(pb_first_bytes(fields.clone(), 8))
+    assert pb_first_var(cc.clone(), 2) == 99
+    assert f64_bits(1.0) == 4607182418800017408u64
+    assert pb_first_str(fields.clone(), 21) == "gpt-6-sol-medium"
+    let td = pb_decode(pb_first_bytes(fields.clone(), 10))
+    assert pb_first_str(td.clone(), 1) == "f"
+    let env = devin_envelope(buf)
+    assert env.len() > 5
+    assert env[0].to_u64() == 0u64
+}
+
+test "devin response envelopes decode text, model and tool fragments" {
+    let delta = std.bytes.Bytes.new()
+    pb_put_str(mut delta, 3, "ok")
+    pb_put_str(mut delta, 15, "m1")
+    let prof = std.bytes.Bytes.new()
+    pb_put_str(mut prof, 9, "gpt-6-sol-medium")
+    pb_put_nested(mut delta, 7, prof)
+    // one tool call split over two fragments
+    let tc1 = std.bytes.Bytes.new()
+    pb_put_str(mut tc1, 1, "call_1")
+    pb_put_str(mut tc1, 2, "lookup")
+    pb_put_str(mut tc1, 3, "{\"q\":")
+    pb_put_nested(mut delta, 6, tc1)
+    let tc2 = std.bytes.Bytes.new()
+    pb_put_str(mut tc2, 3, "1}")
+    pb_put_nested(mut delta, 6, tc2)
+    let env1 = devin_envelope(std.bytes.Bytes.into_vec(move delta))
+    let trailer = std.json.Writer.new()
+    trailer.begin_object()
+    trailer.end_object()
+    let end_env = devin_envelope(std.bytes.of_str(std.json.Writer.finish(move trailer)))
+    let body: Vec<u8> = []
+    body.push_bytes(env1)
+    body.push_bytes(end_env)
+    let text = std.text.from_utf8(body.clone()) catch { Malformed { .. } => "" }
+    let r = devin_parse_bytes(std.bytes.of_str(text))
+    assert r.err.is_empty()
+    assert r.text == "ok"
+    assert r.id == "m1"
+    assert r.calls.len() == 1
+    assert r.calls[0].id == "call_1"
+    assert r.calls[0].name == "lookup"
+    assert r.calls[0].args == "{\"q\":1}"
+    assert nresult_finish(r) == "tool_calls"
+    // error trailer is surfaced
+    let ebody = "{\"error\":{\"message\":\"model unavailable\"}}"
+    let eb = std.bytes.Bytes.new()
+    eb.push_byte(2)
+    eb.push_u32_be(ebody.len().to_u32())
+    eb.push_str(ebody)
+    let e_env = std.bytes.Bytes.into_vec(move eb)
+    let er = devin_parse_bytes(std.bytes.of_str(std.text.from_utf8(e_env) catch { Malformed { .. } => "" }))
+    assert er.err == "model unavailable"
+}
+
+test "native fake upstream: claude translates and returns OpenAI shape" {
+    let stub = http.ClientStubConfig.empty().with_route(http.StubRoute.text(
+        http.Method.Post,
+        http.StubMatch.Exact { path: "/v1/messages" },
+        200,
+        "{\"id\":\"msg_9\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":2,\"output_tokens\":1}}",
+    ))
+    provide { http.Client.Stub(move stub) } {
+        let p = nt_provider("claude", "http://127.0.0.1:9999/v1", "tok", "api_key")
+        let body = "{\"model\":\"claude/claude-sonnet-5-5\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+        let reply = native_complete(p, "claude-sonnet-5-5", "chat/completions", std.bytes.of_str(body))
+        assert reply.status == 200
+        let text = std.text.from_utf8(reply.body.as_bytes().to_vec()) catch { Malformed { .. } => "" }
+        assert text.contains("\"model\":\"claude/claude-sonnet-5-5\"")
+        assert text.contains("\"content\":\"ok\"")
+        assert text.contains("\"prompt_tokens\":2")
+    }
+}
+
+test "native fake upstream: opencode chat and grok responses" {
+    let stub = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            http.Method.Post,
+            http.StubMatch.Exact { path: "/v1/chat/completions" },
+            200,
+            "{\"id\":\"cc1\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"hello\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}",
+        ))
+        .with_route(http.StubRoute.text(
+            http.Method.Post,
+            http.StubMatch.Exact { path: "/v1/responses" },
+            200,
+            "{\"id\":\"rs1\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"grok ok\"}]}],\"usage\":{\"input_tokens\":4,\"output_tokens\":2}}",
+        ))
+    provide { http.Client.Stub(move stub) } {
+        let oc = nt_provider("opencode", "http://127.0.0.1:9999/v1", "tok", "oauth")
+        let body = "{\"model\":\"opencode/deepseek-v4.1-flash\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+        let r1 = native_complete(oc, "deepseek-v4.1-flash", "chat/completions", std.bytes.of_str(body))
+        assert r1.status == 200
+        let t1 = std.text.from_utf8(r1.body.as_bytes().to_vec()) catch { Malformed { .. } => "" }
+        assert t1.contains("\"content\":\"hello\"")
+        let gk = nt_provider("grok", "http://127.0.0.1:9999/v1", "tok", "oauth")
+        let b2 = "{\"model\":\"grok/grok-4.7\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true}"
+        let r2 = native_complete(gk, "grok-4.7", "chat/completions", std.bytes.of_str(b2))
+        assert r2.status == 200
+        let t2 = std.text.from_utf8(r2.body.as_bytes().to_vec()) catch { Malformed { .. } => "" }
+        assert t2.contains("data: ")
+        assert t2.contains("grok ok")
+        assert t2.contains("data: [DONE]")
+    }
+}
+
+test "native fake upstream: devin connect envelope returns OpenAI shape" {
+    let delta = std.bytes.Bytes.new()
+    pb_put_str(mut delta, 3, "devin ok")
+    let env = devin_envelope(std.bytes.Bytes.into_vec(move delta))
+    let text = std.text.from_utf8(env) catch { Malformed { .. } => "" }
+    let stub = http.ClientStubConfig.empty().with_route(http.StubRoute.text(
+        http.Method.Post,
+        http.StubMatch.Exact { path: "/exa.api_server_pb.ApiServerService/GetChatMessage" },
+        200,
+        text,
+    ))
+    provide { http.Client.Stub(move stub) } {
+        let p = nt_provider("devin", "http://127.0.0.1:9999", "wkey", "api_key")
+        let body = "{\"model\":\"devin/gpt-6-sol-medium\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+        let reply = native_complete(p, "gpt-6-sol-medium", "chat/completions", std.bytes.of_str(body))
+        assert reply.status == 200
+        let out = std.text.from_utf8(reply.body.as_bytes().to_vec()) catch { Malformed { .. } => "" }
+        assert out.contains("\"content\":\"devin ok\"")
+        assert out.contains("\"total_tokens\":0")
+    }
+}

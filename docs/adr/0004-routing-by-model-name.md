@@ -1,6 +1,6 @@
 # 0004. Route by provider/model
 
-- Status: accepted
+- Status: accepted; key-unavailable consequence amended by 0008/0009
 - Date: 2027-01-01
 
 ## Context
@@ -12,5 +12,5 @@ The part before the first slash picks the provider; the rest is that provider's 
 ## Consequences
 - No routing table to maintain.
 - The same model can have two names, such as `anthropic/...` directly and `openrouter/anthropic/...`.
-- If a provider's key is missing, its prefix counts as unknown, so the request goes to OpenRouter and is paid for there.
+- If a provider is unavailable (its local CLI credential is missing or it was skipped), its prefix counts as unknown, so the request goes to the provider named `openrouter` if configured, otherwise it is a 404. There are no provider API keys (ADR 0009).
 - If a provider is down, the caller sees the error.

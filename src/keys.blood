@@ -1,9 +1,405 @@
-/// The only place the gateway reads secrets. Replace `load_key` to plug in another key store.
+/// Local CLI credential loading for the native provider kinds.
+/// No API keys in config: credentials come only from the CLI's own login store
+/// (or the same environment overrides the CLI itself honours).
 namespace llm_cli_router
 
-/// The secret called `name`, or `.None` when it is missing or empty.
-fn load_key(name: str) -> Option<str> needs { std.sys.Env } {
-    let found = std.sys.Env.var(name) ?? ""
-    let key = found.trim().clone()
-    if key.is_empty() { .None } else { .Some(key) }
+struct Cred {
+    auth: str = "api_key",
+    key: str = "",
+    refresh: str = "",
+    expires_at: i64 = 0,
+    client_id: str = "",
+    issuer: str = "",
+    refresh_key: str = "",
+    auth_file: str = "",
+    outer_key: str = "",
+    source: str = "",
+    db_path: str = "",
+    cred_id: str = "",
+    server: str = "",
+    base: str = "",
+    scope: str = "",
+}
+
+priv fn env_opt(name: str) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(v) {
+        let t = v.trim().clone()
+        if t.is_empty() { .None } else { .Some(t) }
+    } else {
+        .None
+    }
+}
+
+priv fn home_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var("HOME") ?? "."
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        Malformed { .. } => .None,
+    }
+}
+
+priv fn parse_json_opt(text: str) -> Option<std.json.Value> {
+    try { .Some(std.json.Value.parse(text)?) } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn jstr(v: std.json.Value, key: str) -> str {
+    if std.json.Value.get_view(v, key) is .Some(x) {
+        if std.json.Value.as_str(x) is .Some(s) { return s.clone() }
+    }
+    ""
+}
+
+priv fn jstr_or(v: std.json.Value, key: str, fallback: str) -> str {
+    let s = jstr(v, key)
+    if s.is_empty() { fallback.clone() } else { s }
+}
+
+priv fn jnum(v: std.json.Value, key: str) -> i64 {
+    if std.json.Value.get_view(v, key) is .Some(x) {
+        if std.json.Value.as_i64(x) is .Some(n) { return n }
+        if std.json.Value.as_f64(x) is .Some(f) { return f.to_i64() }
+    }
+    0
+}
+
+priv fn has_nonempty(v: std.json.Value, key: str) -> bool {
+    !jstr(v, key).is_empty()
+}
+
+/// First string value for `key = "value"` in a TOML-ish file.
+priv fn toml_value(text: str, key: str) -> Option<str> {
+    for line in text.lines() {
+        let t = line.trim().clone()
+        if t.starts_with("${key}") {
+            let after = if t.len() > key.len() { t[key.len()..t.len()].clone() } else { "" }
+            if !after.starts_with(" ") && !after.starts_with("=") { continue }
+            let eqpos = t.find("=") catch { NotFound { .. } => t.len() }
+            if eqpos >= t.len() { continue }
+            let rest = t[eqpos + 1..t.len()].clone()
+            let q1 = rest.find("\"") catch { NotFound { .. } => rest.len() }
+            if q1 >= rest.len() { continue }
+            let rest2 = rest[q1 + 1..rest.len()].clone()
+            let q2 = rest2.find("\"") catch { NotFound { .. } => rest2.len() }
+            if q2 < rest2.len() { return .Some(rest2[0..q2].clone()) }
+        }
+    }
+    .None
+}
+
+priv fn claude_config_dirs() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    if env_opt("CLAUDE_CONFIG_DIR") is .Some(d) { out.push(d.clone()) }
+    let h = std.path.join(home_dir(), ".claude")
+    if !out.contains(h) { out.push(h) }
+    out
+}
+
+priv fn claude_from_oauth(v: std.json.Value, source: str, client_id: str, scope: str) -> Option<Cred> {
+    let token = jstr(v, "accessToken")
+    let refresh = jstr(v, "refreshToken")
+    let expires = jnum(v, "expiresAt")
+    if token.is_empty() && refresh.is_empty() { return .None }
+    let cid = if client_id.is_empty() { jstr_or(v, "clientId", "") } else { client_id }
+    .Some(Cred {
+        auth: "oauth", key: token, refresh, expires_at: expires,
+        client_id: cid, source: source.clone(), scope: scope.clone(),
+    })
+}
+
+priv fn load_claude() -> Option<Cred> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if env_opt("CLAUDE_CODE_OAUTH_TOKEN") is .Some(t) {
+        return .Some(Cred { auth: "oauth", key: t, source: "env:CLAUDE_CODE_OAUTH_TOKEN" })
+    }
+    if env_opt("ANTHROPIC_API_KEY") is .Some(k) {
+        return .Some(Cred { auth: "api_key", key: k, source: "env:ANTHROPIC_API_KEY" })
+    }
+    if env_opt("ANTHROPIC_AUTH_TOKEN") is .Some(k) {
+        return .Some(Cred { auth: "bearer", key: k, source: "env:ANTHROPIC_AUTH_TOKEN" })
+    }
+    for d in claude_config_dirs() {
+        let path = std.path.join(d, ".credentials.json")
+        if read_text_opt(path) is .Some(text) {
+            if parse_json_opt(text) is .Some(root) {
+                if std.json.Value.get_view(root, "claudeAiOauth") is .Some(oa) {
+                    if claude_from_oauth(oa, "file", "", "") is .Some(c) { return .Some(c) }
+                }
+            }
+        }
+    }
+    // macOS keychain: "Claude Code-credentials-<sha256(configDir)[:8]>" then the unsuffixed service.
+    let user = env_opt("USER") ?? ""
+    let base = env_opt("CLAUDE_CODE_KEYCHAIN_SERVICE") ?? "Claude Code-credentials"
+    let services: Vec<str> = []
+    for d in claude_config_dirs() {
+        let arr = std.crypto.sha256(std.bytes.of_str(d.clone()))
+        let hex = std.text.to_hex(arr.to_vec())
+        services.push("${base}-${hex[0..8].clone()}")
+    }
+    services.push(base.clone())
+    for svc in services {
+        let cmd = std.sys.command("security")
+        std.sys.arg(mut cmd, "find-generic-password")
+        std.sys.arg(mut cmd, "-a")
+        std.sys.arg(mut cmd, user.clone())
+        std.sys.arg(mut cmd, "-w")
+        std.sys.arg(mut cmd, "-s")
+        std.sys.arg(mut cmd, svc.clone())
+        std.sys.timeout(mut cmd, 5_000_000_000u64)
+        let out = std.sys.Process.run(cmd) catch { _ => continue }
+        let raw = out.stdout.trim().clone()
+        if raw.is_empty() { continue }
+        if parse_json_opt(raw) is .Some(root) {
+            if std.json.Value.get_view(root, "claudeAiOauth") is .Some(oa) {
+                if claude_from_oauth(oa, "keychain", "", "") is .Some(c) { return .Some(c) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn opencode_db_path() -> str needs { std.sys.Env } {
+    if env_opt("OPENCODE_DB") is .Some(p) { return p }
+    let data_home = env_opt("XDG_DATA_HOME") ?? std.path.join(home_dir(), ".local/share")
+    std.path.join(data_home, "opencode/opencode.db")
+}
+
+priv fn opencode_console_cred() -> Option<Cred> needs { std.sys.Env, std.sys.Fs } {
+    let path = opencode_db_path()
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists { return .None }
+    let db = bsqlite.Database.open(path) catch { _ => return .None }
+    defer db.close()
+    let sql = "select id, value from credential where integration_id='opencode' and active=1 order by time_updated desc limit 1"
+    let rows = db.query(sql) catch { _ => return .None }
+    if rows.len() == 0 { return .None }
+    let id = ""
+    let value = ""
+    if rows.cell(0, 0) is .Some(c) { id = c.as_str() ?? "" }
+    if rows.cell(0, 1) is .Some(c) { value = c.as_str() ?? "" }
+    if value.is_empty() { return .None }
+    if parse_json_opt(value) is .Some(v) {
+        let kind = jstr(v, "type")
+        let server = ""
+        if std.json.Value.get_view(v, "metadata") is .Some(md) { server = jstr(md, "server") }
+        if kind == "oauth" && has_nonempty(v, "access") {
+            return .Some(Cred {
+                auth: "oauth", key: jstr(v, "access"), refresh: jstr(v, "refresh"),
+                expires_at: jnum(v, "expires"), db_path: path, cred_id: id, server,
+                source: "sqlite",
+            })
+        }
+        if kind == "key" && has_nonempty(v, "key") {
+            return .Some(Cred { auth: "api_key", key: jstr(v, "key"), source: "sqlite" })
+        }
+    }
+    .None
+}
+
+priv fn load_opencode() -> Option<Cred> needs { std.sys.Env, std.sys.Fs } {
+    if env_opt("OPENCODE_GO_API_KEY") is .Some(k) {
+        return .Some(Cred { auth: "api_key", key: k, source: "env:OPENCODE_GO_API_KEY" })
+    }
+    if env_opt("OPENCODE_API_KEY") is .Some(k) {
+        return .Some(Cred { auth: "api_key", key: k, source: "env:OPENCODE_API_KEY" })
+    }
+    if opencode_console_cred() is .Some(c) { return .Some(c) }
+    let files: Vec<str> = []
+    if env_opt("OPENCODE_AUTH_FILE") is .Some(f) { files.push(f.clone()) }
+    let data_home = env_opt("XDG_DATA_HOME") ?? std.path.join(home_dir(), ".local/share")
+    files.push(std.path.join(data_home, "opencode/auth.json"))
+    files.push(std.path.join(home_dir(), ".config/opencode/auth.json"))
+    for f in files {
+        if read_text_opt(f) is .Some(text) {
+            if parse_json_opt(text) is .Some(root) {
+                if std.json.Value.get_view(root, "opencode-go") is .Some(entry) {
+                    let k = jstr(entry, "key")
+                    if !k.is_empty() { return .Some(Cred { auth: "api_key", key: k, source: f.clone() }) }
+                    let a = jstr(entry, "access")
+                    if !a.is_empty() { return .Some(Cred { auth: "api_key", key: a, source: f.clone() }) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn grok_known_field(k: str) -> bool {
+    if k == "key" || k == "auth_mode" || k == "create_time" || k == "user_id" || k == "email" || k == "first_name" || k == "profile_image_asset_id" || k == "principal_type" || k == "principal_id" || k == "team_id" || k == "team_zero_data_retention" || k == "coding_data_retention_opt_out" || k == "coding_data_team" || k == "expires_at" || k == "oidc_issuer" || k == "expiresAt" {
+        return true
+    }
+    k.starts_with("oidc")
+}
+
+priv fn parse_time_ms(s: str) -> i64 {
+    let r = try { Option.Some(std.time.parse_rfc3339(s)?) } catch { Malformed { .. } => .None }
+    if r is .Some(t) { return t.ns / 1_000_000i64 }
+    0
+}
+
+priv fn grok_from_entry(entry: std.json.Value, outer: str, file: str) -> Option<Cred> needs { std.sys.Env, std.sys.Fs } {
+    let key = jstr(entry, "key")
+    if key.is_empty() { return .None }
+    let issuer = jstr_or(entry, "oidc_issuer", "https://auth.x.ai")
+    let expires_raw = jstr(entry, "expires_at")
+    let expires_ms: i64 = 0
+    if !expires_raw.is_empty() { expires_ms = parse_time_ms(expires_raw.clone()) }
+    // Dynamic refresh-token field: first unknown string field of length >= 20.
+    let refresh_key = ""
+    let refresh_val = ""
+    let oidc_client = ""
+    let email = ""
+    match entry {
+        std.json.Value.Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = keys[i].clone()
+                let vv = values[i]
+                if k == "email" { email = jstr(vv, "email") }
+                if std.json.Value.as_str(vv) is .Some(s) {
+                    let s2 = s.clone()
+                    if refresh_key.is_empty() && !grok_known_field(k.clone()) && s2.len() >= 20 {
+                        refresh_key = k.clone()
+                        refresh_val = s2.clone()
+                    }
+                    if oidc_client.is_empty() && k.starts_with("oidc_") && k != "oidc_issuer" && s2.len() >= 8 {
+                        oidc_client = s2.clone()
+                    }
+                }
+            }
+        },
+        _ => {}
+    }
+    // email usually lives on the outer entry if not nested; best effort.
+    if email.is_empty() { email = jstr(entry, "email") }
+    let client_id = env_opt("GROK_OIDC_CLIENT_ID") ?? oidc_client
+    if client_id.is_empty() && outer.contains("::") {
+        let pos = outer.find("::") catch { NotFound {} => 0 }
+        if pos > 0 { client_id = outer[pos + 2..outer.len()].clone() }
+    }
+    let base_env = env_opt("GROK_CLI_CHAT_PROXY_BASE_URL") ?? env_opt("GROK_BASE_URL") ?? ""
+    let base = base_env
+    if base.is_empty() {
+        let cache_path = std.path.join(grok_home(), "models_cache.json")
+        if read_text_opt(cache_path) is .Some(t) {
+            if parse_json_opt(t) is .Some(cv) {
+                let origin = jstr(cv, "origin")
+                if origin.ends_with("/models") { origin = origin[0..origin.len() - 7].clone() }
+                if origin.starts_with("http://") || origin.starts_with("https://") { base = origin }
+            }
+        }
+    }
+    if base.is_empty() { base = "https://cli-chat-proxy.grok.com/v1" }
+    .Some(Cred {
+        auth: "oauth", key, refresh: refresh_val, expires_at: expires_ms,
+        client_id, issuer, refresh_key, auth_file: file.clone(), outer_key: outer.clone(),
+        source: "file", base,
+    })
+}
+
+priv fn grok_home() -> str needs { std.sys.Env } {
+    if env_opt("GROK_HOME") is .Some(h) { return h }
+    std.path.join(home_dir(), ".grok")
+}
+
+priv fn load_grok() -> Option<Cred> needs { std.sys.Env, std.sys.Fs } {
+    if env_opt("GROK_ACCESS_TOKEN") is .Some(t) {
+        let base = env_opt("GROK_CLI_CHAT_PROXY_BASE_URL") ?? env_opt("GROK_BASE_URL") ?? "https://cli-chat-proxy.grok.com/v1"
+        return .Some(Cred { auth: "token", key: t, source: "GROK_ACCESS_TOKEN", base })
+    }
+    if env_opt("XAI_API_KEY") is .Some(k) {
+        let base = env_opt("GROK_BASE_URL") ?? "https://api.x.ai/v1"
+        return .Some(Cred { auth: "api_key", key: k, source: "XAI_API_KEY", base })
+    }
+    let file = env_opt("GROK_AUTH_FILE") ?? std.path.join(grok_home(), "auth.json")
+    let .Some(text) = read_text_opt(file) else { return .None }
+    let .Some(data) = parse_json_opt(text) else { return .None }
+    if has_nonempty(data, "key") {
+        return grok_from_entry(data, "", file)
+    }
+    match data {
+        std.json.Value.Object { keys, values } => {
+            let chosen: i64 = -1
+            let fallback: i64 = -1
+            for i in 0..keys.len() {
+                let k = keys[i].clone()
+                let vv = values[i]
+                if std.json.Value.get_view(vv, "key") is .Some(kv) {
+                    if std.json.Value.is_str(kv) {
+                        if fallback < 0 { fallback = i.to_i64() }
+                        let issuer = jstr(vv, "oidc_issuer")
+                        let auth_mode = jstr(vv, "auth_mode")
+                        if (k.contains("x.ai") || issuer.contains("x.ai") || !auth_mode.is_empty()) && chosen < 0 {
+                            chosen = i.to_i64()
+                        }
+                    }
+                }
+            }
+            if chosen < 0 { chosen = fallback }
+            if chosen >= 0 {
+                let i = chosen.to_u64()
+                let outer = keys[i].clone()
+                if outer.contains("::") {
+                    let pos = outer.find("::") catch { NotFound {} => 0 }
+                    if pos > 0 { outer = outer[0..pos].clone() }
+                }
+                return grok_from_entry(values[i], outer, file)
+            }
+        },
+        _ => {}
+    }
+    .None
+}
+
+priv fn load_devin() -> Option<Cred> needs { std.sys.Env, std.sys.Fs } {
+    let env_base = env_opt("WINDSURF_API_SERVER_URL") ?? "https://server.codeium.com"
+    if env_opt("WINDSURF_API_KEY") is .Some(k) {
+        return .Some(Cred { auth: "api_key", key: k, source: "WINDSURF_API_KEY", base: env_base })
+    }
+    let paths: Vec<str> = [
+        std.path.join(home_dir(), ".local/share/devin/credentials.toml"),
+        std.path.join(home_dir(), ".config/devin/credentials.toml"),
+    ]
+    for p in paths {
+        if read_text_opt(p) is .Some(text) {
+            if toml_value(text.clone(), "windsurf_api_key") is .Some(k) {
+                let server = toml_value(text.clone(), "api_server_url") ?? env_opt("WINDSURF_API_SERVER_URL") ?? "https://server.codeium.com"
+                return .Some(Cred { auth: "api_key", key: k.clone(), source: p.clone(), base: server.clone() })
+            }
+        }
+    }
+    .None
+}
+
+priv fn load_cred(kind: str) -> Option<Cred> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if kind == "claude" { return load_claude() }
+    if kind == "devin" { return load_devin() }
+    if kind == "grok" { return load_grok() }
+    if kind == "opencode" {
+        if opencode_console_cred() is .Some(x) { return .Some(x) }
+        // fall back to env/auth.json without sqlite
+        if env_opt("OPENCODE_GO_API_KEY") is .Some(k) { return .Some(Cred { auth: "api_key", key: k, source: "env:OPENCODE_GO_API_KEY" }) }
+        if env_opt("OPENCODE_API_KEY") is .Some(k) { return .Some(Cred { auth: "api_key", key: k, source: "env:OPENCODE_API_KEY" }) }
+        let files: Vec<str> = []
+        if env_opt("OPENCODE_AUTH_FILE") is .Some(f) { files.push(f.clone()) }
+        let data_home = env_opt("XDG_DATA_HOME") ?? std.path.join(home_dir(), ".local/share")
+        files.push(std.path.join(data_home, "opencode/auth.json"))
+        files.push(std.path.join(home_dir(), ".config/opencode/auth.json"))
+        for f in files {
+            if read_text_opt(f) is .Some(text) {
+                if parse_json_opt(text) is .Some(root) {
+                    if std.json.Value.get_view(root, "opencode-go") is .Some(entry) {
+                        let k = jstr(entry, "key")
+                        if !k.is_empty() { return .Some(Cred { auth: "api_key", key: k, source: f.clone() }) }
+                        let a = jstr(entry, "access")
+                        if !a.is_empty() { return .Some(Cred { auth: "api_key", key: a, source: f.clone() }) }
+                    }
+                }
+            }
+        }
+    }
+    .None
 }

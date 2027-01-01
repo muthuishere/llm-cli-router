@@ -1,6 +1,6 @@
 # 0005. One shared key, and key loading in one place
 
-- Status: accepted
+- Status: replaced by [0009](0009-no-keys-loopback-trust.md)
 - Date: 2027-01-01
 
 ## Context

@@ -1,0 +1,92 @@
+namespace llm_cli_router
+
+priv fn cfg_parse(text: str) -> Option<ConfigFile> {
+    try {
+        .Some(parse_yaml_config("test.yaml", text)?)
+    } catch {
+        Stop { .. } => .None,
+    }
+}
+
+priv fn cfg_error(text: str) -> str {
+    try {
+        let _ = parse_yaml_config("test.yaml", text)?
+        "ok"
+    } catch {
+        Stop { message } => message,
+    }
+}
+
+test "YAML config reads port, network, excludes and provider kinds" {
+    let text = "port: 4321\nnetwork: false\nexclude:\n  providers: [devin]\n  models: [grok/grok-4.6, kimi-k3]\nproviders:\n  - name: claude\n    kind: claude\n    models: [claude-sonnet-5-5]\n  - name: opencode\n    kind: opencode\n"
+    let config = cfg_parse(text) ?? { assert false; return }
+    if config.port is .Some(port) { assert port == 4321 } else { assert false }
+    if config.network is .Some(net) { assert !net } else { assert false }
+    let .Some(ex) = config.exclude else { assert false; return }
+    if ex.providers is .Some(providers) { assert providers == ["devin"] } else { assert false }
+    if ex.models is .Some(models) { assert models == ["grok/grok-4.6", "kimi-k3"] } else { assert false }
+    assert config.providers.len() == 2
+    assert config.providers[0].name == "claude"
+    assert config.providers[1].name == "opencode"
+    if config.providers[0].models is .Some(models) {
+        assert models == ["claude-sonnet-5-5"]
+    } else {
+        assert false
+    }
+    assert config.providers[1].models.is_none()
+}
+
+test "an OpenAI-compatible provider entry still parses with its base_url and models" {
+    let text = "port: 4141\nproviders:\n  - name: local\n    kind: openai\n    base_url: http://127.0.0.1:11434/v1\n    models: [a/b, c]\n"
+    let config = cfg_parse(text) ?? { assert false; return }
+    assert config.providers.len() == 1
+    assert config.providers[0].name == "local"
+    if config.providers[0].models is .Some(models) {
+        assert models == ["a/b", "c"]
+    } else {
+        assert false
+    }
+}
+
+test "excluded providers and models come from the parsed config" {
+    let text = "providers:\n  - name: devin\n    kind: devin\n    models: [m1]\n  - name: claude\n    kind: claude\n    models: [claude-sonnet-5-5]\nexclude:\n  providers: [devin]\n  models: [claude/claude-sonnet-5-5]\n"
+    let config = cfg_parse(text) ?? { assert false; return }
+    assert excluded_provider(config, "devin")
+    assert !excluded_provider(config, "claude")
+    let .Some(ex) = config.exclude else { assert false; return }
+    let excluded_models = if ex.models is .Some(m) { m.clone() } else { [] }
+    assert model_excluded(excluded_models, "claude", "claude-sonnet-5-5")
+    assert !model_excluded(excluded_models, "devin", "claude-sonnet-5-5")
+}
+
+test "bad config values fail with a clear message" {
+    assert cfg_error("port: 999999\nproviders: []\n").contains("port is too large")
+    assert cfg_error("exclude: nope\nproviders: []\n").contains("exclude must be a mapping")
+    assert cfg_error("port: 4141\n").contains("needs a providers list")
+    assert cfg_error("providers: nope\n").contains("providers must be a list")
+}
+
+test "model cache round-trips, writes under XDG_CACHE_HOME and rejects another base_url" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("llm-router-cache")?
+        defer td.close_quiet()
+        let env = std.sys.EnvMap.empty().set("XDG_CACHE_HOME", td.path())?
+        provide { std.sys.Env.Fixed(move env) } {
+            let models: Vec<str> = ["alpha", "beta"]
+            write_models_cache("fetched", "http://127.0.0.1:9/v1", models)
+            let cached = read_models_cache("fetched", "http://127.0.0.1:9/v1")
+            if cached is .Some(entry) {
+                assert entry.base_url == "http://127.0.0.1:9/v1"
+                assert entry.models == ["alpha", "beta"]
+            } else {
+                assert false
+            }
+            assert read_models_cache("fetched", "http://127.0.0.1:10/v1").is_none()
+            assert read_models_cache("missing", "http://127.0.0.1:9/v1").is_none()
+            let path = std.path.join(td.path(), "llmclirouter/fetched.json")
+            let text = std.sys.Fs.read_text(path)?
+            assert text.contains("\"alpha\"")
+            assert text.contains("\"beta\"")
+        }
+    }
+}

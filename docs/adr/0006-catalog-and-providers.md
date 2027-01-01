@@ -1,6 +1,6 @@
 # 0006. Providers and models in the catalog
 
-- Status: accepted
+- Status: accepted; amended by 0008 and 0009 (no caller key, no `api_key_env`)
 - Date: 2027-01-01
 
 ## Context
@@ -11,14 +11,15 @@ list. Local clients add a second case: a provider that needs no key at all.
 
 ## Decision
 - The model id stays `provider/model` (ADR 0004).
-- Add three read-only endpoints, under `/v1` and `/api/v1`, needing the caller key:
+- Add three read-only endpoints, under `/v1` and `/api/v1`, needing no key (ADR 0009):
   - `GET /providers` - every configured provider, `available` and `model_count`.
   - `GET /models/providers` - each bare model name with every provider that lists it.
   - `GET /models/{provider}/{model}/endpoints` - OpenRouter's shape
     `{data:{id,name,endpoints:[{provider_name,tag,model_id,status}]}}`.
-- A provider without `api_key_env` is ready with no key (a local OpenAI-compatible server).
-- A provider skipped for a missing key stays visible with `available:false`; it is not
-  routable and its prefix counts as unknown, as in ADR 0004.
+- A provider with a local CLI login (or a local OpenAI-compatible server with no key)
+  is ready with no provider API key.
+- A provider whose local CLI credential cannot be found stays visible with
+  `available:false`; it is not routable and its prefix counts as unknown, as in ADR 0004.
 - `/v1/models` still lists only ready providers' models.
 
 ## Consequences

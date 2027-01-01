@@ -1,27 +1,26 @@
-# LLM CLI Router config.
+# llm-cli-router config.
 # Every provider below is included by default. Use `exclude` to leave some out
 # entirely: a provider name, or a model as provider/model (or just the model name
 # to leave it out everywhere). Comments and empty lists are fine.
 port: 4141
 network: false
-api_key_env: LLM_CLI_ROUTER_API_KEY
 
 exclude:
-  providers: []        # e.g. [devin, openai]
+  providers: []        # e.g. [devin]
   models: []           # e.g. [grok/grok-4.6, deepseek-v4.1-flash]
 
 providers:
-  # --- the local CLI clients (OpenAI-compatible `--serve`, no API key) ---------
-  # Start each one first; they bind 127.0.0.1 only:
-  #   claude   8799   node claudefinder/claude-direct-client.mjs --serve 8799
-  #   opencode 8786   node opencodefinder/opencode-direct-client.mjs --serve 8786
-  #   grok     8789   node grokfinder/grok-direct-client.mjs --serve 8789
-  #   devin    8788   node devinfinder/devin-direct-client.mjs --serve 8788
-
+  # The four local CLI providers run inside llm-cli-router itself, in Blood.
+  # There are no external --serve processes to start, no Node at runtime, and no
+  # API keys in this file: each kind reads the credential already stored by the
+  # matching local CLI login (Claude OAuth, Devin credentials.toml, OpenCode
+  # SQLite OAuth, Grok auth.json).
+  #
   # claude and devin have no model catalogue in their client, so their lists
   # (below) are ours. Any other Anthropic / Devin model name still routes.
+
   - name: claude
-    base_url: http://127.0.0.1:8799/v1
+    kind: claude
     models:
       - claude-sonnet-5-5
       - claude-opus-5-5
@@ -33,7 +32,7 @@ providers:
       - claude-opus-4-8
 
   - name: devin
-    base_url: http://127.0.0.1:8788/v1
+    kind: devin
     models:
       - gpt-6-sol-medium
       - gpt-6-2-sol-medium
@@ -45,33 +44,11 @@ providers:
       - opus-5-5-medium
       - fable-5-2-medium
 
-  # opencode and grok list their models from their own /v1/models; the router
-  # reads that at startup and caches it for a day in ~/.cache/llmclirouter/.
+  # opencode uses its built-in model table; grok reads its /models catalogue at
+  # startup and caches it for a day in ~/.cache/llmclirouter/ (falling back to
+  # its known models when offline).
   - name: opencode
-    base_url: http://127.0.0.1:8786/v1
+    kind: opencode
 
   - name: grok
-    base_url: http://127.0.0.1:8789/v1
-
-  # --- remote providers: on only when their API key is set ---------------------
-  # A missing key skips the provider; its models are read at startup and cached
-  # for a day too.
-  - name: openai
-    base_url: https://api.openai.com/v1
-    api_key_env: OPENAI_API_KEY
-
-  - name: anthropic
-    base_url: https://api.anthropic.com/v1
-    api_key_env: ANTHROPIC_API_KEY
-
-  - name: gemini
-    base_url: https://generativelanguage.googleapis.com/v1beta/openai
-    api_key_env: GEMINI_API_KEY
-
-  - name: deepseek
-    base_url: https://api.deepseek.com/v1
-    api_key_env: DEEPSEEK_API_KEY
-
-  - name: openrouter
-    base_url: https://openrouter.ai/api/v1
-    api_key_env: OPENROUTER_API_KEY
+    kind: grok

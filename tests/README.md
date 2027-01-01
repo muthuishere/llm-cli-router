@@ -1,0 +1,1 @@
+Live-socket checks from the old Python harness (200 concurrent streams, 20 MB body, loopback-only listen) are not covered by `blood test`; verify them manually against a running binary when changing the server wiring.

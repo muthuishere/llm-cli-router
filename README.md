@@ -1,6 +1,6 @@
 # llm-cli-router
 
-An OpenRouter-style gateway in one executable, written in Blood. One address and one key in front of any OpenAI-compatible provider and the local AI CLI clients (Claude, Devin, OpenCode, Grok).
+An OpenRouter-style gateway in one Blood executable. One loopback address in front of the local AI CLI logins (Claude, Devin, OpenCode, Grok). It holds the native provider protocols itself: there is no Node or `.mjs` at runtime, no external `--serve` client process, no provider API key and no caller API key. What it must do is in [SPEC.md](SPEC.md); what it is, what it is not and why are in [docs/adr](docs/adr/README.md). Current status is in [HANDOVER.md](HANDOVER.md).
 
 **Before you use it:** this tool sends requests through AI subscriptions logged in to CLI and desktop apps. Anthropic explicitly does not permit routing Claude Free, Pro, Max or Ultra subscription credentials through third-party tools ([Claude Code legal and compliance](https://code.claude.com/docs/en/legal-and-compliance)), so a Claude account used this way can be limited, suspended or banned. Other providers have their own terms that may also restrict this use; check each one. Read [TERMS.md](TERMS.md) and [PRIVACY.md](PRIVACY.md), and accept that risk. The software comes with no warranty.
 
@@ -8,9 +8,9 @@ An OpenRouter-style gateway in one executable, written in Blood. One address and
 
 Version 0.1.0. Currently a single executable built with Blood 0.0.30, verified on **macOS arm64**; Linux is untested. No binary is committed to the repository.
 
-The CLI providers (Claude, Devin, OpenCode, Grok) currently work by fronting separate Node `--serve` sidecar scripts (see below). Native in-router CLI providers written in Blood are accepted in [ADR 0008](docs/adr/0008-native-cli-providers.md) but **not built yet**.
+The four CLI providers (Claude, Devin, OpenCode, Grok) are native in-router providers written in Blood ([ADR 0008](docs/adr/0008-native-cli-providers.md)); the router reads each CLI's local login and speaks its wire protocol itself. There is no caller key and no provider API key; trust is loopback only ([ADR 0009](docs/adr/0009-no-keys-loopback-trust.md)).
 
-This is experimental, self-hosted software, not production-hardened: one shared caller key and no usage limits. What it is and is not is in [ADR 0001](docs/adr/0001-what-this-project-is.md); the full contract is [SPEC.md](SPEC.md); current test status is [HANDOVER.md](HANDOVER.md).
+This is experimental, self-hosted software, not production-hardened: no usage limits and loopback trust only. What it is and is not is in [ADR 0001](docs/adr/0001-what-this-project-is.md); the full contract is [SPEC.md](SPEC.md); current test status is [HANDOVER.md](HANDOVER.md).
 
 ## Quick start
 
@@ -18,82 +18,59 @@ Build (requires Blood 0.0.30; after building there is no runtime to install):
 
 ```sh
 blood build -o llm-cli-router
-export LLM_CLI_ROUTER_API_KEY=YOUR_KEY_HERE          # the key your callers use
-./llm-cli-router                                     # reads ~/.config/llmclirouter/config.yaml
+./llm-cli-router            # reads ~/.config/llmclirouter/config.yaml
 ```
 
-With no argument the gateway reads `~/.config/llmclirouter/config.yaml` when it exists, else `./config.yaml`; pass another config path as the first argument. It will not start without the caller key or at least one ready provider. Remote providers without their key set are skipped; the local CLI providers need no key. Open http://127.0.0.1:4141 to see how to connect.
+With no argument the gateway reads `~/.config/llmclirouter/config.yaml` when it exists, else `./config.yaml`; pass another config path as the first argument. It starts when at least one provider is ready. Open http://127.0.0.1:4141 to see how to connect. It listens on loopback only unless `network: true` is set in the config. Provider credentials come only from the local CLI logins already on this machine (Claude OAuth, Devin `credentials.toml`, OpenCode SQLite OAuth, Grok `auth.json`); a provider whose login cannot be found is shown as `available:false` and skipped. There is no caller key: anyone who can reach the loopback port can call the gateway.
 
 On macOS arm64 the same binary is packaged for npm as `llm-cli-router` (`npm install -g llm-cli-router`) once a release has been published by the release workflow; until then build from source. See [CONTRIBUTING.md](CONTRIBUTING.md#ci-release-and-npm) for the release steps and required npm settings.
 
-Rename `YOUR_KEY_HERE` to whatever secret you choose — the caller sends it as `Authorization: Bearer YOUR_KEY`.
-
-### Local CLI providers (today: Node `--serve` sidecars)
-
-The four direct clients are separate Node scripts, not part of this repository. Each exposes an OpenAI-compatible `--serve` on loopback. Start the ones you want, using free ports matching `base_url` in your config (the example uses 8799/8786/8789/8788 because 8787 is taken by `auth-proxy.mjs` on the author's Mac):
-
-```sh
-D=~/muthu/deemwarworkspace/decompile
-node $D/claudefinder/claude-direct-client.mjs --serve 8799
-node $D/opencodefinder/opencode-direct-client.mjs --serve 8786
-node $D/grokfinder/grok-direct-client.mjs --serve 8789
-node $D/devinfinder/devin-direct-client.mjs --serve 8788
-```
-
-Then `claude/claude-sonnet-5-5`, `opencode/deepseek-v4.1-flash`, `grok/grok-4.7`, `devin/gpt-6-sol-medium` all work through the router. Point `D` at your own checkout of those scripts.
-
-Notes from the clients' author:
-- `tool_calls` come back in one terminal chunk, not as incremental argument fragments; no reasoning field is forwarded; devin usage is always zeros; session headers only matter for opencode.
-- Claude OAuth calls consume the subscription; the client adds the billing block itself — do not replace `system[0]`.
-- No client has a token-refresh mutex; avoid many requests at the same moment near token expiry, and do not run the real CLI and the router against the same account during a refresh.
-- A stray provider API-key env var overrides the subscription login. Check `--whoami` and the env before live runs. Keep the clients on 127.0.0.1 (they have no auth).
-
 ## Config
-
-`~/.config/llmclirouter/config.yaml` (else `./config.yaml`, or the path you pass); YAML or JSON with the same fields. Every provider and model is included by default; leave things out with `exclude`:
-
+`~/.config/llmclirouter/config.yaml` (or `./config.yaml`); JSON works too. Every provider is included by default; leave things out with `exclude`:
 ```yaml
+port: 4141
+network: false
 exclude:
   providers: [devin]                 # whole provider
   models: [grok/grok-4.6, kimi-k3]   # provider/model, or a bare model name everywhere
+providers:
+  - name: claude
+    kind: claude
+  - name: devin
+    kind: devin
+  - name: opencode
+    kind: opencode
+  - name: grok
+    kind: grok
 ```
+`kind` selects the native provider (`claude`, `devin`, `opencode`, `grok`), or `openai` with a local `base_url` for an OpenAI-compatible server (no key). Previous `--serve` entries and `api_key_env` fields are gone. `claude` and `devin` keep short model lists in [config.yaml](config.yaml); OpenCode uses its built-in 40-model protocol table, and Grok reads `GET <base>/models` and caches it for a day in `~/.cache/llmclirouter/` (falling back to its known four models when offline). Add a provider by adding it to `providers` and restarting.
 
-Providers without `models` are read from their `/v1/models` and cached for a day in `~/.cache/llmclirouter/` (or `$XDG_CACHE_HOME/llmclirouter/`). See [config.yaml](config.yaml) for every provider. Add a provider by adding it to `providers` and restarting. Full field reference: [SPEC.md](SPEC.md).
+## Catalog endpoints
+- `GET /v1/models` — ready providers' models as `provider/model`
+- `GET /v1/providers` — providers with `available` and `model_count`
+- `GET /v1/models/providers` — each bare model with the providers that offer it
+- `GET /v1/models/{provider}/{model}/endpoints` — OpenRouter's endpoints shape
 
-## Load keys your own way
+`/api/v1/...` is the same as `/v1/...`. `/v1/chat/completions` (plus `/v1/responses` and `/v1/embeddings` where available) keeps streaming SSE, tool calls and usage; OpenAI-native providers are passed through byte-exactly apart from the model name, native CLI kinds are translated to and from OpenAI's shape.
 
-Replace the body of `load_key` in [`src/keys.blood`](src/keys.blood). Nothing else reads a secret; the config holds environment variable names, never keys.
-
-## Endpoints
-
-Model names are `provider/model`; the prefix picks the provider, and an unknown prefix goes to the `openrouter` provider when one is configured. `/api/v1/...` is the same as `/v1/...`.
-
-| Method | Path | Key |
-|---|---|---|
-| GET | `/` (connect page) | no |
-| GET | `/healthz` | no |
-| GET | `/v1/models` — ready providers' models as `provider/model` | yes |
-| GET | `/v1/providers` — providers with `available` and `model_count` | yes |
-| GET | `/v1/models/providers` — each bare model with the providers that offer it | yes |
-| GET | `/v1/models/{provider}/{model}/endpoints` — OpenRouter's endpoints shape | yes |
-| POST | `/v1/chat/completions` — forwarded, streaming or not | yes |
-| POST | `/v1/responses` — forwarded, if the provider has it | yes |
-| POST | `/v1/embeddings` — forwarded, if the provider has it | yes |
-
-Only the top-level `model` value is rewritten; the rest of the body, status codes, errors and streams pass through unchanged. See [SPEC.md](SPEC.md#rules) for the rules.
+## Caveats from the reference clients
+- Streamed tool calls from native providers arrive in one terminal chunk (the whole `tool_calls`), not as incremental argument fragments.
+- No reasoning field is forwarded.
+- Devin usage is always zeros.
+- Session headers only matter for opencode.
+- Claude OAuth calls consume the subscription; the client adds the billing block itself — do not replace `system[0]`.
+- The router reads the local CLI login tokens at startup; automatic token refresh is not wired yet, so if a login expires run the CLI login again and restart.
+- A stray provider API-key env var overrides the subscription login. Check the CLI's own `--whoami` and the env before live runs.
+- OpenCode's static list still has stale free models; some free entries are rejected upstream with HTTP 400 ("Model ... isn't included in OpenCode Go").
 
 ## Build and test
-
 ```sh
-blood build -o llm-cli-router
 blood check
-blood test                                            # 11 unit tests
-python3 tests/acceptance.py ./llm-cli-router          # spec, fake provider
-python3 tests/config_yaml.py ./llm-cli-router         # YAML config, excludes, model cache
-python3 tests/decompile_chain.py ./llm-cli-router     # router -> four Node CLI clients -> fake upstream
+blood lint
+blood test
+blood build -o llm-cli-router
 ```
-
-The tests use fake providers, so they need no real key and cost nothing. `tests/decompile_chain.py` additionally needs Node and the external direct-client scripts (it defaults to `~/muthu/deemwarworkspace/decompile`; pass the directory as a second argument).
+The tests are Blood tests in `src/*_tests.blood`: routing and model swap, catalog endpoints, YAML config, excludes and the model cache, streaming and tool calls, and fake-upstream protocol tests for the native providers. No Python harness and no live socket are needed.
 
 ## Docs
 
@@ -105,5 +82,4 @@ The tests use fake providers, so they need no real key and cost nothing. `tests/
 - [TERMS.md](TERMS.md) and [PRIVACY.md](PRIVACY.md) — legal terms and data handling
 
 ## Limits
-
-Blood is pre-alpha, and its bindings to the AWS-LC TLS library are unaudited. Providers must support TLS 1.3. The gateway itself serves plain HTTP, so put HTTPS in front before using it beyond a trusted network. There are no usage limits: anyone with the key can spend your provider credit. Not in this version: per-person keys, usage limits, billing, fallback to another provider, a dashboard, and translating providers that do not speak the OpenAI API.
+Blood is pre-alpha, and its bindings to the AWS-LC TLS library are unaudited. Providers must support TLS 1.3. The gateway itself serves plain HTTP on loopback: keep it on loopback (`network: false`). Before any public address, it needs HTTPS in front, per-person keys and spending limits (ADR 0009); there are no usage limits today, so leave it on this machine.

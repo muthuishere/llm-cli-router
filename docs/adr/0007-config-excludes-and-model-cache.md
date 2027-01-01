@@ -1,6 +1,6 @@
 # 0007. One config file, excludes, and a day-long model cache
 
-- Status: accepted
+- Status: accepted; amended by 0008/0009 (provider kinds, no keys)
 - Date: 2027-01-01
 
 ## Context
@@ -16,7 +16,8 @@ clients, OpenRouter) need not be asked on every start.
   `provider/model` pair, or a bare model name from every provider. Excluded entries
   are logged and are not listed or routed.
 - A provider's own `models` list, when present, is used as written. Otherwise the list
-  is read from `GET {base_url}/models`, stripped of the provider's own prefix
+  is read from the provider's own catalogue (`GET {base_url}/models` for an
+  OpenAI-compatible entry), stripped of the provider's own prefix
   (`opencode-go/...` becomes `...`; OpenRouter's `vendor/model` ids are kept), and
   cached for 24 hours in `~/.cache/llmclirouter/<provider>.json`
   (`$XDG_CACHE_HOME` if set). A fresh cache is used without a network call; if the live

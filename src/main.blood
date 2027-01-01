@@ -20,8 +20,8 @@ priv const HOST_TTL_NS: u64 = 300_000_000_000
 @derive(std.Json)
 priv struct ProviderFile {
     name: str,
-    base_url: str,
-    api_key_env: Option<str>,
+    kind: str = "openai",
+    base_url: Option<str>,
     models: Option<Vec<str>>,
 }
 
@@ -35,7 +35,6 @@ priv struct ExcludeFile {
 priv struct ConfigFile {
     port: Option<u16>,
     network: Option<bool>,
-    api_key_env: Option<str>,
     exclude: Option<ExcludeFile>,
     providers: Vec<ProviderFile>,
 }
@@ -61,14 +60,6 @@ priv fn refuse(status: u16, code: str, message: str) -> http.Response {
     http.Response.json(status, ErrorBody { error: ErrorDetail { message: message.clone(), r#type: kind.clone(), code: code.clone() } })
 }
 
-priv fn allowed(gateway: Gateway, req: http.Request) -> bool {
-    if req.bearer() is .Some(key) { gateway.key.eq_str(key) } else { false }
-}
-
-priv fn no_key() -> http.Response {
-    refuse(401, "invalid_api_key", "Missing or wrong API key. Send it as: Authorization: Bearer YOUR_KEY")
-}
-
 priv layer Exchange.Front(gateway: Gateway): http.Exchange {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add_with_plan(http.Method.Get, "/", PAGE, http.BodyPlan.Discard)?
@@ -91,24 +82,10 @@ priv layer Exchange.Front(gateway: Gateway): http.Exchange {
         let reply = match meta.route_id % ALIAS {
             PAGE => http.Response.text(200, page()).with_content_type("text/html; charset=utf-8"),
             HEALTH => http.Response.text(200, "ok"),
-            MODELS => if allowed(gateway, req) {
-                http.Response.text(200, gateway.models_json.clone()).with_content_type("application/json")
-            } else {
-                no_key()
-            },
-            PROVIDERS => if allowed(gateway, req) {
-                http.Response.text(200, providers_reply(gateway.providers)).with_content_type("application/json")
-            } else {
-                no_key()
-            },
-            MODEL_PROVIDERS => if allowed(gateway, req) {
-                http.Response.text(200, model_providers_reply(gateway.providers)).with_content_type("application/json")
-            } else {
-                no_key()
-            },
-            ENDPOINTS => if !allowed(gateway, req) {
-                no_key()
-            } else if req.param(0) is .Some(provider_name) {
+            MODELS => http.Response.text(200, gateway.models_json.clone()).with_content_type("application/json"),
+            PROVIDERS => http.Response.text(200, providers_reply(gateway.providers)).with_content_type("application/json"),
+            MODEL_PROVIDERS => http.Response.text(200, model_providers_reply(gateway.providers)).with_content_type("application/json"),
+            ENDPOINTS => if req.param(0) is .Some(provider_name) {
                 if req.param(1) is .Some(model_name) && endpoints_reply(gateway.providers, provider_name, model_name) is .Some(reply) {
                     http.Response.text(200, reply).with_content_type("application/json")
                 } else {
@@ -123,10 +100,10 @@ priv layer Exchange.Front(gateway: Gateway): http.Exchange {
     }
 }
 
-/// Runs on a worker. It only prepares the upstream call; the reactor then streams the reply.
-priv layer WorkerHandler.Forward(gateway: Gateway): http.WorkerHandler {
+/// Runs on a worker. OpenAI-native providers only prepare the upstream call; the reactor streams it.
+/// Native CLI kinds translate the OpenAI request, call the provider and translate the reply back.
+priv layer WorkerHandler.Forward(gateway: Gateway): http.WorkerHandler needs { http.Client } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        if !allowed(gateway, req) { return http.Outcome.Reply(no_key()) }
         try {
             let body = req.body_bytes()
             let .Some(spot) = find_model(body)? else {
@@ -135,12 +112,18 @@ priv layer WorkerHandler.Forward(gateway: Gateway): http.WorkerHandler {
             let .Some(target) = route(gateway.providers, spot.model) else {
                 return http.Outcome.Reply(refuse(404, "model_not_found", "No provider for model '${spot.model}'. Use provider/model; GET /v1/models lists them."))
             }
+            let provider = gateway.providers[target.provider]
             let path = match meta.route_id % ALIAS {
                 EMBEDDINGS => "embeddings",
                 RESPONSES => "responses",
                 _ => "chat/completions",
             }
-            let provider = gateway.providers[target.provider]
+            if provider.kind != "openai" {
+                if path == "embeddings" {
+                    return http.Outcome.Reply(refuse(400, "unsupported", "The ${provider.kind} provider has no embeddings endpoint."))
+                }
+                return http.Outcome.Reply(native_complete(provider, target.model, path, body))
+            }
             let out = http.ClientRequest.post("${provider.base}/$path")
                 .with_bytes_body(with_model(body, spot, target.model))
                 .with_header("Content-Type", "application/json")?
@@ -203,17 +186,25 @@ priv fn yaml_provider(doc: yaml.Doc, item: yaml.NodeId, where: str) -> ProviderF
     if doc.kind(item) != .Map { fail Stop { message: "$where must be a mapping" } }
     let .Some(name_node) = doc.get(item, "name") else { fail Stop { message: "$where needs a name" } }
     let name = yaml_text(doc, name_node, "$where name")?
-    let .Some(base_node) = doc.get(item, "base_url") else { fail Stop { message: "provider '${name}' needs a base_url" } }
-    let base_url = yaml_text(doc, base_node, "provider '${name}' base_url")?
-    let api_key_env: Option<str> = .None
-    if doc.get(item, "api_key_env") is .Some(node) {
-        if !doc.is_null(node) { api_key_env = .Some(yaml_text(doc, node, "provider '${name}' api_key_env")?) }
+    let kind = "openai"
+    if doc.get(item, "kind") is .Some(node) {
+        if !doc.is_null(node) { kind = yaml_text(doc, node, "provider '${name}' kind")? }
+    }
+    if kind != "openai" && kind != "claude" && kind != "devin" && kind != "opencode" && kind != "grok" {
+        fail Stop { message: "provider '${name}' has unknown kind '$kind' (use openai, claude, devin, opencode or grok)" }
+    }
+    let base_url: Option<str> = .None
+    if doc.get(item, "base_url") is .Some(node) {
+        if !doc.is_null(node) { base_url = .Some(yaml_text(doc, node, "provider '${name}' base_url")?) }
+    }
+    if kind == "openai" && base_url.is_none() {
+        fail Stop { message: "provider '${name}' needs a base_url" }
     }
     let models: Option<Vec<str>> = .None
     if doc.get(item, "models") is .Some(node) {
         if !doc.is_null(node) { models = .Some(yaml_str_list(doc, node, "provider '${name}' models")?) }
     }
-    ProviderFile { name, base_url, api_key_env, models }
+    ProviderFile { name, kind, base_url, models }
 }
 
 priv fn yaml_exclude(doc: yaml.Doc, root: yaml.NodeId) -> Option<ExcludeFile> fails { Stop } {
@@ -252,10 +243,6 @@ priv fn parse_yaml_config(path: str, text: str) -> ConfigFile fails { Stop } {
             network = .Some(b)
         }
     }
-    let api_key_env: Option<str> = .None
-    if doc.get(root, "api_key_env") is .Some(node) {
-        if !doc.is_null(node) { api_key_env = .Some(yaml_text(doc, node, "api_key_env")?) }
-    }
     let exclude = yaml_exclude(doc, root)?
     let providers: Vec<ProviderFile> = []
     let .Some(seq) = doc.get(root, "providers") else { fail Stop { message: "$path: needs a providers list" } }
@@ -265,7 +252,7 @@ priv fn parse_yaml_config(path: str, text: str) -> ConfigFile fails { Stop } {
         providers.push(yaml_provider(doc, item, "each provider")?)
         cur = doc.next_child(seq, item)
     }
-    ConfigFile { port, network, api_key_env, exclude, providers }
+    ConfigFile { port, network, exclude, providers }
 }
 
 priv fn load_config(path: str) -> ConfigFile needs { std.sys.Fs } fails { Stop } {
@@ -334,9 +321,9 @@ priv fn write_models_cache(provider: str, base: str, models: Vec<str>) needs { s
     }
 }
 
-/// Providers whose key is missing are skipped, so one config file can list everything you might use.
+/// Providers whose local CLI credential is missing are skipped, so one config can list everything.
 priv fn open_providers(config: ConfigFile) -> Vec<Provider>
-    needs { http.Client, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { Stop }
+    needs { http.Client, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { Stop }
 {
     let out: Vec<Provider> = []
     for p in config.providers {
@@ -346,23 +333,85 @@ priv fn open_providers(config: ConfigFile) -> Vec<Provider>
         }
         if p.name.is_empty() || p.name.contains("/") { fail Stop { message: "provider name '${p.name}' must be non-empty and have no slash" } }
         if find_provider(out, p.name).is_some() { fail Stop { message: "provider '${p.name}' is listed twice" } }
-        let _ = http.parse_url(p.base_url) catch {
-            http.BadUrl { .. } => fail Stop { message: "provider '${p.name}' has a base_url that is not an http or https URL" },
-        }
-        let base = if p.base_url.ends_with("/") { p.base_url[0..p.base_url.len() - 1].clone() } else { p.base_url.clone() }
-        let key = ""
-        if p.api_key_env is .Some(name) {
-            let .Some(value) = load_key(name) else {
-                std.sys.Stdio.eprintln("  ${p.name}: skipped, $name is not set")
-                out.push(Provider { name: p.name.clone(), base, key: "", models: [], available: false })
-                continue
+        if p.kind == "openai" {
+            let base_raw = p.base_url ?? ""
+            let _ = http.parse_url(base_raw) catch {
+                http.BadUrl { .. } => fail Stop { message: "provider '${p.name}' has a base_url that is not an http or https URL" },
             }
-            key = value
+            let base = if base_raw.ends_with("/") { base_raw[0..base_raw.len() - 1].clone() } else { base_raw.clone() }
+            let provider = Provider { name: p.name.clone(), base, key: "", models: [], available: true, kind: "openai" }
+            if p.models is .Some(names) {
+                provider.models = names.clone()
+            } else {
+                let cached = read_models_cache(p.name, provider.base)
+                let fresh: bool = false
+                if cached is .Some(entry) {
+                    let age = std.time.wall_ns() - entry.fetched_at
+                    if age >= 0 && age <= MODEL_CACHE_TTL_NS { fresh = true }
+                }
+                if fresh {
+                    if cached is .Some(entry) { provider.models = entry.models.clone() }
+                    std.sys.Stdio.eprintln("  ${p.name}: ${provider.models.len()} models (cached)")
+                } else {
+                    let live = fetch_models(provider) catch {
+                        Stop { message } => {
+                            std.sys.Stdio.eprintln("  ${p.name}: on, but its model list failed: $message")
+                            []
+                        },
+                    }
+                    if live.len() > 0 {
+                        provider.models = normalize_models(p.name, move live)
+                        write_models_cache(p.name, provider.base, provider.models)
+                    } else if cached is .Some(entry) {
+                        provider.models = entry.models.clone()
+                        std.sys.Stdio.eprintln("  ${p.name}: using cached models")
+                    }
+                }
+            }
+            if config.exclude is .Some(ex) {
+                if ex.models is .Some(names) {
+                    let kept: Vec<str> = []
+                    for m in provider.models {
+                        if !model_excluded(names, p.name, m) { kept.push(m.clone()) }
+                    }
+                    provider.models = kept
+                }
+            }
+            std.sys.Stdio.eprintln("  ${p.name}: on, ${provider.models.len()} models")
+            out.push(move provider)
+            continue
         }
-        let provider = Provider { name: p.name.clone(), base, key, models: [], available: true }
+        // Native CLI provider kinds.
+        let .Some(cred) = load_cred(p.kind) else {
+            std.sys.Stdio.eprintln("  ${p.name}: skipped, no local ${p.kind} login found")
+            out.push(Provider { name: p.name.clone(), base: "", key: "", models: [], available: false, kind: p.kind.clone() })
+            continue
+        }
+        let base = if p.kind == "claude" {
+            std.sys.Env.var("ANTHROPIC_BASE_URL") ?? "https://api.anthropic.com"
+        } else if p.kind == "opencode" {
+            std.sys.Env.var("OPENCODE_GO_BASE_URL") ?? "https://opencode.ai/zen/go/v1"
+        } else if !cred.base.is_empty() {
+            cred.base.clone()
+        } else if p.kind == "devin" {
+            "https://server.codeium.com"
+        } else {
+            "https://cli-chat-proxy.grok.com/v1"
+        }
+        let mut_base = if p.base_url is .Some(u) { u.clone() } else { base.clone() }
+        let use_base = if mut_base.ends_with("/") { mut_base[0..mut_base.len() - 1].clone() } else { mut_base.clone() }
+        let provider = Provider {
+            name: p.name.clone(), base: use_base, key: cred.key.clone(), models: [], available: true,
+            kind: p.kind.clone(), auth: cred.auth.clone(), refresh: cred.refresh.clone(),
+            expires_at: cred.expires_at, client_id: cred.client_id.clone(), issuer: cred.issuer.clone(),
+            auth_file: cred.auth_file.clone(), outer_key: cred.outer_key.clone(),
+            source: cred.source.clone(), db_path: cred.db_path.clone(), cred_id: cred.cred_id.clone(),
+            server: if p.kind == "opencode" { std.sys.Env.var("OPENCODE_GO_GOOGLE_BASE_URL") ?? "https://opencode.ai/inference/go/google/v1beta" } else { cred.server.clone() }, scope: cred.scope.clone(),
+        }
+        if cred.refresh_key.len() > 0 { provider.refresh_key = cred.refresh_key.clone() }
         if p.models is .Some(names) {
             provider.models = names.clone()
-        } else {
+        } else if p.kind == "grok" {
             let cached = read_models_cache(p.name, provider.base)
             let fresh: bool = false
             if cached is .Some(entry) {
@@ -373,20 +422,19 @@ priv fn open_providers(config: ConfigFile) -> Vec<Provider>
                 if cached is .Some(entry) { provider.models = entry.models.clone() }
                 std.sys.Stdio.eprintln("  ${p.name}: ${provider.models.len()} models (cached)")
             } else {
-                let live = fetch_models(provider) catch {
-                    Stop { message } => {
-                        std.sys.Stdio.eprintln("  ${p.name}: on, but its model list failed: $message")
-                        []
-                    },
-                }
+                let live = fetch_grok_models(provider) ?? []
                 if live.len() > 0 {
                     provider.models = normalize_models(p.name, move live)
                     write_models_cache(p.name, provider.base, provider.models)
                 } else if cached is .Some(entry) {
                     provider.models = entry.models.clone()
                     std.sys.Stdio.eprintln("  ${p.name}: using cached models")
+                } else {
+                    provider.models = native_default_models(p.kind)
                 }
             }
+        } else {
+            provider.models = native_default_models(p.kind)
         }
         if config.exclude is .Some(ex) {
             if ex.models is .Some(names) {
@@ -397,14 +445,14 @@ priv fn open_providers(config: ConfigFile) -> Vec<Provider>
                 provider.models = kept
             }
         }
-        std.sys.Stdio.eprintln("  ${p.name}: on, ${provider.models.len()} models")
+        std.sys.Stdio.eprintln("  ${p.name}: on (${p.kind}), ${provider.models.len()} models")
         out.push(move provider)
     }
     let ready: u64 = 0
     for p in out {
         if p.available { ready += 1 }
     }
-    if ready == 0 { fail Stop { message: "no provider is ready; set at least one provider key or add a provider that needs no key" } }
+    if ready == 0 { fail Stop { message: "no provider is ready; check your local CLI logins or config.yaml" } }
     out
 }
 
@@ -421,20 +469,16 @@ priv fn models_reply(providers: Vec<Provider>) -> str {
 }
 
 priv fn serve(path: str) -> u8
-    needs { http.HostLookup, tls.Tls, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks }
+    needs { http.HostLookup, tls.Tls, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks }
     fails { Stop }
 {
     let config = load_config(path)?
-    let key_name = config.api_key_env.clone() ?? "LLM_CLI_ROUTER_API_KEY"
-    let .Some(key) = load_key(key_name) else {
-        fail Stop { message: "$key_name is not set. It is the key your callers will use." }
-    }
     std.sys.Stdio.eprintln("llm-cli-router: providers")
     // Providers come only from the config file, so plain HTTP and private addresses are the owner's choice.
     let client = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
     let providers = provide { http.Client.Reactor(client) } { open_providers(config)? }
     let models_json = models_reply(providers)
-    let gateway = Gateway { key: std.Redacted.new(key), providers, models_json }
+    let gateway = Gateway { providers, models_json }
 
     let addr = if config.network ?? false { 0 } else { http.LOOPBACK }
     let port = config.port ?? 4141
@@ -449,7 +493,7 @@ priv fn serve(path: str) -> u8
     defer handle.release()
     let pipe = http.PipeConfig { client, max_in_flight: MAX_STREAMS }
     std.sys.Stdio.eprintln("llm-cli-router: ready at http://127.0.0.1:${srv.port()}  (open it in a browser to connect)")
-    let fault: str = provide { http.SseHub.None, WorkerHandler.Forward(gateway) } {
+    let fault: str = provide { http.SseHub.None, http.Client.Reactor(client), WorkerHandler.Forward(gateway) } {
         scope {
             let workers = fork { pool.run() }
             defer pool.close()

@@ -7,13 +7,27 @@ struct Provider {
     base: str,
     key: str,
     models: Vec<str>,
-    /// False when the provider is listed in the config but was skipped at startup, such as a missing key.
+    /// False when the provider is listed in the config but was skipped at startup, such as a missing local login.
     available: bool,
+    /// `openai` (OpenAI-compatible URL) or a native CLI kind: claude, devin, opencode, grok.
+    kind: str = "openai",
+    auth: str = "api_key",
+    refresh: str = "",
+    expires_at: i64 = 0,
+    client_id: str = "",
+    issuer: str = "",
+    refresh_key: str = "",
+    auth_file: str = "",
+    outer_key: str = "",
+    source: str = "",
+    db_path: str = "",
+    cred_id: str = "",
+    server: str = "",
+    scope: str = "",
 }
 
 /// Everything a request needs. Built once at startup and then only read.
 struct Gateway {
-    key: std.Redacted<str>,
     providers: Vec<Provider>,
     /// The finished `/v1/models` reply.
     models_json: str,

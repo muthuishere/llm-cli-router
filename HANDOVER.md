@@ -3,56 +3,48 @@
 Last updated: 2027-01-01. Read this first, then [SPEC.md](SPEC.md) and [docs/adr](docs/adr/README.md).
 
 ## Where it stands
-Version 0.1.0 is built and working: one 3.8 MB macOS arm64 executable, `llm-cli-router`. It is not running now. A private GitHub repository `llm-cli-router` holds the source; the binary is not committed.
+Version 0.1.0 is built as one Blood executable, `llm-cli-router`. It is not running now. A private GitHub repository `llm-cli-router` holds the source; the binary is not committed.
 
-It fronts the four local AI CLI clients (Claude, Devin, OpenCode, Grok) through their own OpenAI-compatible `--serve` endpoints, with no provider API key needed, plus the usual remote providers when their keys are set. Model ids are `provider/model`, OpenRouter style.
+It fronts the four local AI CLI providers (Claude, Devin, OpenCode, Grok) natively: the router speaks each CLI's wire protocol and reads its local CLI login in Blood. There is no Node or `.mjs` at runtime, no external `--serve` client process, no provider API key and no caller key; trust is loopback only. OpenAI-compatible local providers can still be listed with a `base_url` and `kind: openai` if present. Model ids are `provider/model`, OpenRouter style. Ids and naming are `llm-cli-router` everywhere (binary, package, docs).
 
 ## Tested on 2027-01-01
-- `blood check`, `blood lint` (0 findings) and `blood test` (11 tests) pass.
-- `tests/acceptance.py`: all checks pass with a fake provider — byte-exact forwarding, tool calls, streaming, 200 streams at once, 20 MB body, wrong keys and bad requests, plus the new catalog endpoints (`/v1/providers`, `/v1/models/providers`, `/v1/models/{provider}/{model}/endpoints`), a no-key provider and its 401/404 cases.
-- `tests/config_yaml.py`: all pass — YAML config, `exclude.providers` / `exclude.models`, 24-hour model cache written and reused with the provider down.
-- `tests/decompile_chain.py`: all pass — router → each client's `--serve` → fake upstream for claude, devin, opencode and grok, with the right path, bare model name, provider key and no caller key.
-- Live: cache warmed from the running opencode and grok clients (40 and 4 models). One real call `opencode/deepseek-v4.1-flash` answered `ok` through the full chain. `opencode/step-5-preview-free`, `longcat-2.5-free` and `cat-jam-free` were rejected by the Go backend with HTTP 400 ("Model ... isn't included in OpenCode Go") — the client's static list has stale free entries.
-- Earlier v0.1.0 checks still stand: official OpenAI Python client works; real HTTPS reaches OpenAI, Anthropic, Gemini, DeepSeek and OpenRouter (fake keys were refused through the gateway); OpenRouter's public list loads at startup.
+- `blood check`, `blood lint` (0 findings) and `blood test` (37 tests) cover router behaviour in `src/*_tests.blood`: routing and model swap, catalog replies, YAML config, excludes and the 24-hour model cache, streaming and tool calls, translation for all four native providers and fake-upstream calls for Claude, OpenCode, Grok and Devin. The old Python test files are removed.
+- Live calls through the built router with the real local logins: `opencode/deepseek-v4.1-flash`, `claude/claude-sonnet-5-5` and `grok/grok-4.7` all answered `ok`. The Devin protocol, protobuf envelope and credential load work end-to-end: the server accepts the request and returns its own error ("This model is no longer available for your account") for every model currently in `config.yaml`, so the account's model list needs refreshing.
+- Earlier end-to-end checks with fake upstreams stood: byte-exact passthrough for OpenAI-native providers, tool calls, streaming, wrong-input errors, catalog endpoints, no-key loopback access, and each CLI provider's path, bare model name and local credential with no caller key.
+- Reference-client caveats still apply: streamed tool calls arrive in one terminal chunk, no reasoning field is forwarded, Devin usage is always zeros, session headers matter only for opencode, Claude OAuth calls consume the subscription and the router adds the billing block itself (do not replace `system[0]`), and a stray provider API-key env var overrides the subscription login.
 
 ## Not tested
-- A successful answer from claude, devin or grok through the router with real credentials (only fake upstreams so far).
-- Model lists from OpenAI, Anthropic, Gemini and DeepSeek.
+- A successful Devin answer through the router (the account currently rejects the listed models).
+- Automatic token refresh: credentials are read from the local CLI stores and refresh tokens are kept, but the router does not refresh an expired token yet.
 - `"network": true`, Linux, running for days.
 
 ## Start it
 ```sh
-export LLM_CLI_ROUTER_API_KEY=YOUR_KEY_HERE     # the key your callers use
+~/muthu/gitworkspace/blood-router/llm-cli-router    # reads ~/.config/llmclirouter/config.yaml
 ```
-Start the local clients you want (ports as in the README), then:
-```sh
-~/muthu/gitworkspace/llm-cli-router/llm-cli-router        # reads ~/.config/llmclirouter/config.yaml
-```
-Open http://127.0.0.1:4141.
+No key environment variable and no client processes are needed. Open http://127.0.0.1:4141.
 
 ## Files
 | File | What it does |
 |---|---|
-| `src/keys.blood` | `load_key`, the only place secrets are read |
 | `src/route.blood` | Picks the provider, swaps the model name, catalog replies, excludes |
 | `src/main.blood` | YAML/JSON config, model cache, startup, endpoints, forwarding |
+| `src/keys.blood` | Local CLI credential loading (no provider API keys, no caller key) |
+| `src/native.blood` | Claude, Devin, OpenCode and Grok protocols, translation and upstream calls |
 | `src/page.blood` | The connect page |
-| `config.yaml` | Every provider and model; `exclude` to leave some out (also copied to `~/.config/llmclirouter/config.yaml`) |
-| `tests/acceptance.py` | Tests the executable against the spec |
-| `tests/config_yaml.py` | YAML config, excludes, the model cache |
-| `tests/decompile_chain.py` | Router → the four CLI clients → fake upstream |
+| `src/*_tests.blood` | `blood test` suites: routing, catalog, config/cache, native translation and fake upstreams |
+| `blood-lint.json` | Allows the intentional catch-fallback and clone lint advice |
+| `config.yaml` | Provider kinds (`claude`, `devin`, `opencode`, `grok`), excludes, port (also copied to `~/.config/llmclirouter/config.yaml`) |
 
 ## Next steps
-1. Owner: replace `load_key` with your own key loading.
-2. Make one small real call to claude, devin and grok (opencode is already proven live).
-3. Owner to decide whether the repo is public and whether it gets a public address. Before any public address: HTTPS in front, per-person keys and spending limits (ADR 0005).
-4. Optional: refresh the opencode client's free-model list with the decompile agent (the devin `--serve` defaultModel shadowing bug was fixed by decompile and the chain test now starts it without `--model`).
-5. Optional: a provider concurrency cap in the router, or a refresh mutex in the clients, for their single-use OAuth refresh tokens.
+1. Refresh the Devin account's available model list (the current `config.yaml` names are rejected upstream) and make one real Devin call.
+2. Automatic OAuth token refresh for Claude, OpenCode and Grok (refresh tokens are already loaded; one in-flight refresh per provider is the target design).
+3. Owner to decide whether the repo is public and whether it gets a public address. Before any public address: HTTPS in front, per-person keys and spending limits (ADR 0009).
 
 ## Good to know about Blood
 - Every route needs its own number, even for an alias of the same endpoint. That is why `ALIAS` exists.
 - `http.Client.Live` refuses plain HTTP and private addresses. Local providers need `http.Client.Reactor` with both allowed.
 - JSON cursor offsets are relative. `find_model` uses `std.json.Pull` to get positions in the whole body.
-- A request to an unreachable provider returns a plain-text 502 written by Blood's proxy.
+- A request to an unreachable OpenAI-native provider returns a plain-text 502 written by Blood's proxy.
 - YAML nodes are a flat tape: use `Doc.next_child(parent, cur)` inside a sequence, not `next_sibling`.
-- The installed version is 0.0.30. Rerun both test suites after any Blood upgrade.
+- The installed version is 0.0.30. Rerun `blood check`, `blood lint` and `blood test` after any Blood upgrade.

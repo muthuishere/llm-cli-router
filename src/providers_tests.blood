@@ -1,0 +1,104 @@
+namespace llm_cli_router
+
+priv fn prv_parse(text: str) -> Option<ConfigFile> {
+    try {
+        .Some(parse_yaml_config("test.yaml", text)?)
+    } catch {
+        Stop { .. } => .None,
+    }
+}
+
+priv fn prv_open(config: ConfigFile) -> Vec<Provider>
+    needs { http.Client, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    try {
+        open_providers(config)?
+    } catch {
+        Stop { .. } => [],
+    }
+}
+
+test "fake upstream: a models-less OpenAI-compatible provider reads and normalizes its model list" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Process.Test, std.sys.Stdio.Null, std.sys.Clock.Fixed } {
+    let td = std.r#test.TempDir.with_prefix("llm-router-upstream")?
+    defer td.close_quiet()
+    let text = "port: 4141\nnetwork: false\nproviders:\n  - name: fetched\n    kind: openai\n    base_url: http://127.0.0.1:9999/v1/\n"
+    let config = prv_parse(text) ?? { assert false; return }
+    let env = std.sys.EnvMap.empty().set("XDG_CACHE_HOME", td.path())?
+    let stub = http.ClientStubConfig.empty().with_route(http.StubRoute.text(
+        http.Method.Get,
+        http.StubMatch.Exact { path: "/v1/models" },
+        200,
+        "{\"data\":[{\"id\":\"fetched/alpha\"},{\"id\":\"beta\"}]}",
+    ))
+    provide { http.Client.Stub(move stub), std.sys.Env.Fixed(move env) } {
+        let ps = prv_open(config)
+        assert ps.len() == 1
+        if ps.len() == 1 {
+            assert ps[0].name == "fetched"
+            assert ps[0].available
+            assert ps[0].key.is_empty()
+            assert ps[0].base == "http://127.0.0.1:9999/v1"
+            assert ps[0].models == ["alpha", "beta"]
+        }
+    }
+    }
+}
+
+test "fake upstream: excludes drop providers and models from the opened list" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Process.Test, std.sys.Stdio.Null, std.sys.Clock.Fixed } {
+    let td = std.r#test.TempDir.with_prefix("llm-router-excludes")?
+    defer td.close_quiet()
+    let text = "port: 4141\nexclude:\n  providers: [off]\n  models: [fetched/gamma, alpha]\nproviders:\n  - name: fetched\n    kind: openai\n    base_url: http://127.0.0.1:9999/v1\n  - name: off\n    kind: openai\n    base_url: http://127.0.0.1:9999/v1\n"
+    let config = prv_parse(text) ?? { assert false; return }
+    let env = std.sys.EnvMap.empty().set("XDG_CACHE_HOME", td.path())?
+    let stub = http.ClientStubConfig.empty().with_route(http.StubRoute.text(
+        http.Method.Get,
+        http.StubMatch.Exact { path: "/v1/models" },
+        200,
+        "{\"data\":[{\"id\":\"fetched/alpha\"},{\"id\":\"beta\"},{\"id\":\"gamma\"}]}",
+    ))
+    provide { http.Client.Stub(move stub), std.sys.Env.Fixed(move env) } {
+        let ps = prv_open(config)
+        assert ps.len() == 1
+        if ps.len() == 1 {
+            assert ps[0].name == "fetched"
+            assert ps[0].models == ["beta"]
+        }
+    }
+    }
+}
+
+test "fake upstream down: a fresh model cache from the first start is reused" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Process.Test, std.sys.Stdio.Null, std.sys.Clock.Fixed } {
+    let td = std.r#test.TempDir.with_prefix("llm-router-cache-reuse")?
+    defer td.close_quiet()
+    let text = "port: 4141\nexclude:\n  models: [fetched/gamma]\nproviders:\n  - name: fetched\n    kind: openai\n    base_url: http://127.0.0.1:9999/v1\n"
+    let first = prv_parse(text) ?? { assert false; return }
+    let env1 = std.sys.EnvMap.empty().set("XDG_CACHE_HOME", td.path())?
+    let stub = http.ClientStubConfig.empty().with_route(http.StubRoute.text(
+        http.Method.Get,
+        http.StubMatch.Exact { path: "/v1/models" },
+        200,
+        "{\"data\":[{\"id\":\"fetched/alpha\"},{\"id\":\"beta\"},{\"id\":\"gamma\"}]}",
+    ))
+    provide { http.Client.Stub(move stub), std.sys.Env.Fixed(move env1) } {
+        let ps = prv_open(first)
+        assert ps.len() == 1
+        if ps.len() == 1 { assert ps[0].models == ["alpha", "beta"] }
+    }
+
+    let second = prv_parse(text) ?? { assert false; return }
+    let env2 = std.sys.EnvMap.empty().set("XDG_CACHE_HOME", td.path())?
+    let dead = http.ClientStubConfig.empty().with_default_reply(http.StubReply.Err {
+        kind: http.RequestError.Transport { detail: "provider is down" },
+    })
+    provide { http.Client.Stub(move dead), std.sys.Env.Fixed(move env2), std.sys.Stdio.Capture } {
+        let ps = prv_open(second)
+        assert ps.len() == 1
+        if ps.len() == 1 { assert ps[0].models == ["alpha", "beta"] }
+        let log = std.sys.Stdio.Capture.stderr_text()?
+        assert log.contains("cached")
+    }
+    }
+}

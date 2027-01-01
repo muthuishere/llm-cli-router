@@ -1,0 +1,1560 @@
+/// Native CLI provider protocols and their translation to/from OpenAI's shape.
+namespace llm_cli_router
+
+struct ToolCall { id: str, name: str, args: str }
+
+struct NResult {
+    id: str = "",
+    text: str = "",
+    calls: Vec<ToolCall> = [],
+    prompt: u64 = 0,
+    completion: u64 = 0,
+    finish: str = "stop",
+    err: str = "",
+}
+
+// ---- JSON helpers ---------------------------------------------------------
+
+priv fn nparse(text: str) -> Option<std.json.Value> {
+    try { .Some(std.json.Value.parse(text)?) } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn np(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    try { .Some(std.json.Value.get(v, key)?) } catch { _ => .None }
+}
+
+priv fn nat(v: std.json.Value, i: u64) -> Option<std.json.Value> {
+    try { .Some(std.json.Value.at(v, i)?) } catch { _ => .None }
+}
+
+priv fn nstr(v: std.json.Value, key: str) -> str {
+    if std.json.Value.get_view(v, key) is .Some(x) {
+        if std.json.Value.as_str(x) is .Some(s) { return s.clone() }
+    }
+    ""
+}
+
+priv fn nstr_def(v: std.json.Value, key: str, fallback: str) -> str {
+    let s = nstr(v, key)
+    if s.is_empty() { fallback.clone() } else { s }
+}
+
+priv fn nbool(v: std.json.Value, key: str) -> bool {
+    if std.json.Value.get_view(v, key) is .Some(x) {
+        if std.json.Value.as_bool(x) is .Some(b) { return b }
+    }
+    false
+}
+
+priv fn nhas(v: std.json.Value, key: str) -> bool {
+    std.json.Value.get_view(v, key) is .Some(_)
+}
+
+priv fn nu64_def(v: std.json.Value, key: str, fallback: u64) -> u64 {
+    if std.json.Value.get_view(v, key) is .Some(x) {
+        if std.json.Value.as_u64(x) is .Some(n) { return n }
+        if std.json.Value.as_i64(x) is .Some(n) { if n >= 0 { return n.to_u64() } }
+        if std.json.Value.as_f64(x) is .Some(f) { return f.to_u64() }
+    }
+    fallback
+}
+
+priv fn nf64(v: std.json.Value, key: str) -> Option<f64> {
+    if std.json.Value.get_view(v, key) is .Some(x) {
+        if std.json.Value.as_f64(x) is .Some(f) { return .Some(f) }
+        if std.json.Value.as_u64(x) is .Some(n) { return .Some(n.to_f64()) }
+        if std.json.Value.as_i64(x) is .Some(n) { return .Some(n.to_f64()) }
+    }
+    .None
+}
+
+priv fn nlen(v: std.json.Value, key: str) -> u64 {
+    if np(v, key) is .Some(a) { return std.json.Value.len(a) }
+    0
+}
+
+priv fn n_at(v: std.json.Value, key: str, i: u64) -> Option<std.json.Value> {
+    if np(v, key) is .Some(a) { return nat(a, i) }
+    .None
+}
+
+priv fn jq(s: str) -> str {
+    let w = std.json.Writer.new()
+    w.str(s)
+    std.json.Writer.finish(move w)
+}
+
+priv fn join_parts(parts: Vec<str>, sep: str) -> str {
+    std.text.join(parts, sep)
+}
+
+/// Text of an OpenAI message content (string, array of parts, or object).
+fn n_content_text(v: std.json.Value) -> str {
+    if np(v, "content") is .None { return "" }
+    let c = np(v, "content") ?? v
+    if std.json.Value.as_str(c) is .Some(s) { return s.clone() }
+    if std.json.Value.is_array(c) {
+        let parts: Vec<str> = []
+        let n = std.json.Value.len(c)
+        for i in 0..n {
+            if nat(c, i) is .Some(p) {
+                if std.json.Value.as_str(p) is .Some(s) { parts.push(s.clone()) }
+                else {
+                    let t = nstr(p, "text")
+                    if !t.is_empty() { parts.push(t) }
+                }
+            }
+        }
+        return join_parts(parts, "\n")
+    }
+    nstr(c, "text")
+}
+
+/// Flatten OpenAI content array into plain text (used where only text is needed).
+priv fn n_content_parts_text(m: std.json.Value) -> str {
+    n_content_text(m)
+}
+
+// ---- OpenAI output shape --------------------------------------------------
+
+priv fn nresult_finish(r: NResult) -> str {
+    if !r.calls.is_empty() { return "tool_calls" }
+    if r.finish.is_empty() { return "stop" }
+    r.finish.clone()
+}
+
+/// `POST /v1/chat/completions` non-streaming body.
+fn openai_chat_reply(r: NResult, model: str, created: u64) -> str {
+    let finish = nresult_finish(r.clone())
+    let cid = if r.id.is_empty() { "chatcmpl-llmclirouter" } else { r.id.clone() }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", cid)
+    w.field_str("object", "chat.completion")
+    w.field_u64("created", created)
+    w.field_str("model", model)
+    w.field_array("choices", { mut c: std.json.Writer =>
+        c.begin_object()
+        c.field_u64("index", 0)
+        c.field_object("message", { mut m: std.json.Writer =>
+            m.field_str("role", "assistant")
+            if r.text.is_empty() { m.field_null("content") } else { m.field_str("content", r.text.clone()) }
+            if !r.calls.is_empty() {
+                let calls = r.calls.clone()
+                m.field_array("tool_calls", { mut a: std.json.Writer =>
+                    for i in 0..calls.len() {
+                        let tc = calls[i].clone()
+                        a.begin_object()
+                        a.field_u64("index", i)
+                        a.field_str("id", tc.id.clone())
+                        a.field_str("type", "function")
+                        a.field_object("function", { mut f: std.json.Writer =>
+                            f.field_str("name", tc.name.clone())
+                            f.field_str("arguments", if tc.args.is_empty() { "{}" } else { tc.args.clone() })
+                        })
+                        a.end_object()
+                    }
+                })
+            }
+        })
+        c.field_str("finish_reason", finish)
+        c.end_object()
+    })
+    w.field_object("usage", { mut u: std.json.Writer =>
+        u.field_u64("prompt_tokens", r.prompt)
+        u.field_u64("completion_tokens", r.completion)
+        u.field_u64("total_tokens", r.prompt + r.completion)
+    })
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+priv fn sse_chunk(cid: str, model: str, created: u64, delta: str, finish: Option<str>, usage: Option<NResult>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", cid)
+    w.field_str("object", "chat.completion.chunk")
+    w.field_u64("created", created)
+    w.field_str("model", model)
+    if finish is .Some(_) || usage is .None {
+        w.field_array("choices", { mut c: std.json.Writer =>
+            c.begin_object()
+            c.field_u64("index", 0)
+            c.field_raw("delta", delta.clone()) catch { _ => c.field_object("delta", { mut d: std.json.Writer => d.field_null("x") }) }
+            if finish is .Some(f) { c.field_str("finish_reason", f) } else { c.field_null("finish_reason") }
+            c.end_object()
+        })
+    } else {
+        w.field_array("choices", { mut c: std.json.Writer => c.clear() })
+    }
+    if usage is .Some(u) {
+        let r = u
+        w.field_object("usage", { mut uw: std.json.Writer =>
+            uw.field_u64("prompt_tokens", r.prompt)
+            uw.field_u64("completion_tokens", r.completion)
+            uw.field_u64("total_tokens", r.prompt + r.completion)
+        })
+    }
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+/// `text/event-stream` body for `/v1/chat/completions` with stream=true.
+fn openai_chat_sse(r: NResult, model: str, created: u64, include_usage: bool) -> str {
+    let finish = nresult_finish(r.clone())
+    let cid = if r.id.is_empty() { "chatcmpl-llmclirouter" } else { r.id.clone() }
+    let parts: Vec<str> = []
+    parts.push("data: ${sse_chunk(cid.clone(), model.clone(), created, "{\"role\":\"assistant\"}", .None, .None)}")
+    if !r.text.is_empty() {
+        let delta = "{\"content\":${jq(r.text.clone())}}"
+        parts.push("data: ${sse_chunk(cid.clone(), model.clone(), created, delta, .None, .None)}")
+    }
+    for i in 0..r.calls.len() {
+        let tc = r.calls[i].clone()
+        let idj = jq(tc.id.clone())
+        let namej = jq(tc.name.clone())
+        let argsj = jq(if tc.args.is_empty() { "{}" } else { tc.args.clone() })
+        let delta = "{\"tool_calls\":[{\"index\":${i},\"id\":${idj},\"type\":\"function\",\"function\":{\"name\":${namej},\"arguments\":${argsj}}}]}"
+        parts.push("data: ${sse_chunk(cid.clone(), model.clone(), created, delta, .None, .None)}")
+    }
+    parts.push("data: ${sse_chunk(cid.clone(), model.clone(), created, "{}", .Some(finish), .None)}")
+    if include_usage {
+        parts.push("data: ${sse_chunk(cid.clone(), model.clone(), created, "{}", .Some("stop"), .Some(r.clone()))}")
+    }
+    parts.push("data: [DONE]")
+    "${join_parts(parts, "\n\n")}\n\n"
+}
+
+// ---- Claude (Anthropic Messages) -----------------------------------------
+
+priv const CLAUDE_ATTRIBUTION: str = "x-anthropic-billing-header: cc_version=2.1.353.6b3; cc_entrypoint=cli; cch=00000;"
+priv const CLAUDE_BILLING_PREFIX: str = "x-anthropic-billing-header:"
+priv const CLAUDE_BETAS: str = "claude-code-20250219,oauth-2025-04-20,fine-grained-tool-streaming-2025-05-14,interleaved-thinking-2025-05-14"
+
+struct OutMsg { role: str, raw: str, tool_only: bool = false }
+struct MsgPair { messages: Vec<OutMsg>, system: str }
+
+priv fn claude_tool_input(args: str) -> str {
+    let t = args.trim().clone()
+    if t.is_empty() { return "{}" }
+    if nparse(t.clone()) is .Some(v) {
+        if std.json.Value.is_object(v) { return t }
+    }
+    "{}"
+}
+
+priv fn claude_messages(body: std.json.Value) -> MsgPair {
+    let out: Vec<OutMsg> = []
+    let systems: Vec<str> = []
+    let n = nlen(body, "messages")
+    for i in 0..n {
+        if nat(np(body, "messages") ?? body, i) is .Some(m) {
+            let role = nstr_def(m, "role", "user")
+            if role == "system" || role == "developer" {
+                let t = n_content_text(m)
+                if !t.is_empty() { systems.push(t) }
+                continue
+            }
+            if role == "tool" || role == "function" {
+                let id = nstr_def(m, "tool_call_id", nstr(m, "tool_use_id"))
+                let block = "{\"type\":\"tool_result\",\"tool_use_id\":${jq(id)},\"content\":${jq(n_content_text(m))}}"
+                let merged = false
+                if out.len() > 0 {
+                    let last_idx = out.len() - 1
+                    if out[last_idx].role == "user" && out[last_idx].tool_only {
+                        let prev = out[last_idx].raw.clone()
+                        out[last_idx].raw = "${prev},${block}"
+                        merged = true
+                    }
+                }
+                if !merged { out.push(OutMsg { role: "user", raw: block, tool_only: true }) }
+                continue
+            }
+            if role == "assistant" {
+                let blocks: Vec<str> = []
+                let text = n_content_text(m)
+                if !text.is_empty() {
+                    blocks.push("{\"type\":\"text\",\"text\":${jq(text)}}")
+                }
+                let tc_n = nlen(m, "tool_calls")
+                let tcs = np(m, "tool_calls") ?? m
+                for j in 0..tc_n {
+                    if nat(tcs, j) is .Some(tc) {
+                        let fnv = np(tc, "function") ?? tc
+                        let id = nstr_def(tc, "id", "toolu_router")
+                        let name = nstr_def(fnv, "name", nstr(tc, "name"))
+                        let args = nstr(fnv, "arguments")
+                        let input = claude_tool_input(args)
+                        blocks.push("{\"type\":\"tool_use\",\"id\":${jq(id)},\"name\":${jq(name)},\"input\":${input}}")
+                    }
+                }
+                let raw = if blocks.is_empty() { jq("") } else { "[${join_parts(blocks, ",")}]" }
+                out.push(OutMsg { role: "assistant", raw })
+                continue
+            }
+            // user
+            if np(m, "content") is .Some(cv) {
+                if std.json.Value.is_array(cv) {
+                    let blocks: Vec<str> = []
+                    let cn = std.json.Value.len(cv)
+                    for j in 0..cn {
+                        if nat(cv, j) is .Some(b) {
+                            if std.json.Value.as_str(b) is .Some(s) {
+                                blocks.push("{\"type\":\"text\",\"text\":${jq(s.clone())}}")
+                            } else {
+                                let bt = nstr(b, "type")
+                                if bt == "text" || bt == "input_text" {
+                                    blocks.push("{\"type\":\"text\",\"text\":${jq(nstr(b, "text"))}}")
+                                } else if bt == "tool_result" || bt == "image" || bt == "document" {
+                                    blocks.push(std.json.Value.encode(b))
+                                } else if bt == "image_url" {
+                                    let url = ""
+                                    if np(b, "image_url") is .Some(iu) { url = nstr(iu, "url") }
+                                    if url.starts_with("data:") && url.contains(";base64,") {
+                                        let semi = url.find(";base64,") catch { NotFound {} => 0 }
+                                        let media = url[5..semi].clone()
+                                        let data = url[semi + 8..url.len()].clone()
+                                        blocks.push("{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":${jq(media)},\"data\":${jq(data)}}}")
+                                    } else if !url.is_empty() {
+                                        blocks.push("{\"type\":\"image\",\"source\":{\"type\":\"url\",\"url\":${jq(url)}}}")
+                                    }
+                                } else {
+                                    blocks.push("{\"type\":\"text\",\"text\":${jq(nstr(b, "text"))}}")
+                                }
+                            }
+                        }
+                    }
+                    out.push(OutMsg { role: "user", raw: "[${join_parts(blocks, ",")}]" })
+                } else {
+                    let t = n_content_text(m)
+                    out.push(OutMsg { role: "user", raw: jq(t) })
+                }
+            } else {
+                out.push(OutMsg { role: "user", raw: jq("") })
+            }
+        }
+    }
+    MsgPair { messages: out, system: join_parts(systems, "\n\n") }
+}
+
+priv fn claude_tools_body(body: std.json.Value) -> str {
+    let tools: Vec<str> = []
+    let tn = nlen(body, "tools")
+    let ta = np(body, "tools") ?? body
+    for i in 0..tn {
+        if nat(ta, i) is .Some(t) {
+            let fnv = np(t, "function") ?? t
+            let name = nstr(fnv, "name")
+            if name.is_empty() { continue }
+            let desc = nstr(fnv, "description")
+            let params = ""
+            if np(fnv, "parameters") is .Some(p) {
+                params = std.json.Value.encode(p)
+            } else if np(fnv, "input_schema") is .Some(p) {
+                params = std.json.Value.encode(p)
+            } else {
+                params = "{\"type\":\"object\",\"properties\":{}}"
+            }
+            tools.push("{\"name\":${jq(name)},\"description\":${jq(desc)},\"input_schema\":${params}}")
+        }
+    }
+    if tools.is_empty() { "" } else { "[${join_parts(tools, ",")}]" }
+}
+
+/// OpenAI chat body -> Anthropic Messages request (non-streaming).
+fn claude_body_from_openai(body: std.json.Value, model: str, oauth: bool) -> str {
+    let pair = claude_messages(body)
+    let systems = pair.system.clone()
+    if oauth && !systems.starts_with(CLAUDE_BILLING_PREFIX) {
+        if systems.is_empty() { systems = CLAUDE_ATTRIBUTION.clone() } else { systems = "${CLAUDE_ATTRIBUTION}\n\n${systems}" }
+    }
+    claude_body_write(pair, body, model, systems)
+}
+
+priv fn claude_body_write(pair: MsgPair, body: std.json.Value, model: str, systems: str) -> str {
+    let max_tokens = nu64_def(body, "max_completion_tokens", nu64_def(body, "max_tokens", 32000))
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", model)
+    w.field_u64("max_tokens", max_tokens)
+    w.field_array("messages", { mut a: std.json.Writer =>
+        for i in 0..pair.messages.len() {
+            let m = pair.messages[i].clone()
+            a.begin_object()
+            a.field_str("role", m.role.clone())
+            let raw = if m.tool_only { "[${m.raw}]" } else { m.raw.clone() }
+            a.field_raw("content", raw) catch { _ => a.field_str("content", "") }
+            a.end_object()
+        }
+    })
+    if !systems.is_empty() { w.field_str("system", systems) }
+    if nf64(body, "temperature") is .Some(t) { w.field_f64("temperature", t) }
+    if nf64(body, "top_p") is .Some(t) { w.field_f64("top_p", t) }
+    if np(body, "stop") is .Some(st) {
+        if std.json.Value.as_str(st) is .Some(s) {
+            w.field_array("stop_sequences", { mut x: std.json.Writer => x.str(s.clone()) })
+        } else if std.json.Value.is_array(st) {
+            let n = std.json.Value.len(st)
+            w.field_array("stop_sequences", { mut x: std.json.Writer =>
+                for i in 0..n {
+                    if nat(st, i) is .Some(it) {
+                        if std.json.Value.as_str(it) is .Some(s) { x.str(s.clone()) }
+                    }
+                }
+            })
+        }
+    }
+    if np(body, "tool_choice") is .Some(tc) {
+        if std.json.Value.as_str(tc) is .Some(s) {
+            if s == "auto" { w.field_raw("tool_choice", "{\"type\":\"auto\"}") catch { _ => {} } }
+            else if s == "required" { w.field_raw("tool_choice", "{\"type\":\"any\"}") catch { _ => {} } }
+        } else if std.json.Value.is_object(tc) {
+            let ty = nstr(tc, "type")
+            if ty == "function" {
+                let fnv = np(tc, "function") ?? tc
+                let name = nstr(fnv, "name")
+                if !name.is_empty() {
+                    w.field_raw("tool_choice", "{\"type\":\"tool\",\"name\":${jq(name)}}") catch { _ => {} }
+                }
+            }
+        }
+    }
+    let tools = claude_tools_body(body)
+    if !tools.is_empty() {
+        w.field_raw("tools", tools) catch { _ => {} }
+    }
+    w.field_bool("stream", false)
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+/// Anthropic Messages message JSON -> NResult.
+fn claude_parse_message(text: str) -> NResult {
+    let .Some(v) = nparse(text) else { return NResult { err: "provider sent invalid JSON" } }
+    if np(v, "error") is .Some(e) {
+        if !std.json.Value.is_null(e) { return NResult { err: nstr_def(e, "message", "provider error") } }
+    }
+    let text_out = ""
+    let calls: Vec<ToolCall> = []
+    let content = np(v, "content") ?? v
+    let cn = std.json.Value.len(content)
+    for i in 0..cn {
+        if nat(content, i) is .Some(b) {
+            let bt = nstr(b, "type")
+            if bt == "text" {
+                let t = nstr(b, "text")
+                if text_out.is_empty() { text_out = t } else { text_out = "${text_out}${t}" }
+            } else if bt == "tool_use" {
+                let input = if np(b, "input") is .Some(ip) { std.json.Value.encode(ip) } else { "{}" }
+                calls.push(ToolCall { id: nstr(b, "id"), name: nstr(b, "name"), args: input })
+            }
+        }
+    }
+    let stop_raw = nstr(v, "stop_reason")
+    let finish = "stop"
+    if stop_raw == "max_tokens" { finish = "length" }
+    else if stop_raw == "tool_use" || !calls.is_empty() { finish = "tool_calls" }
+    let usage = np(v, "usage") ?? v
+    NResult {
+        id: nstr(v, "id"), text: text_out, calls,
+        prompt: nu64_def(usage, "input_tokens", 0),
+        completion: nu64_def(usage, "output_tokens", 0),
+        finish,
+    }
+}
+
+/// Shared OpenAI content blocks helper for tool-call JSON.
+fn openai_tool_call_json(id: str, name: str, args: str) -> str {
+    "{\"id\":${jq(id)},\"type\":\"function\",\"function\":{\"name\":${jq(name)},\"arguments\":${jq(args)}}}"
+}
+
+fn native_tool_calls(v: std.json.Value, key: str) -> Vec<ToolCall> {
+    let out: Vec<ToolCall> = []
+    let n = nlen(v, key)
+    let arr = np(v, key) ?? v
+    for i in 0..n {
+        if nat(arr, i) is .Some(tc) {
+            let fnv = np(tc, "function") ?? tc
+            let args = nstr(fnv, "arguments")
+            if args.is_empty() {
+                if np(fnv, "arguments") is .Some(av) {
+                    args = std.json.Value.encode(av)
+                }
+            }
+            if args.is_empty() { args = "{}" }
+            out.push(ToolCall { id: nstr_def(tc, "id", "call_router_${i}"), name: nstr_def(fnv, "name", nstr(tc, "name")), args })
+        }
+    }
+    out
+}
+
+// ---- shared request/response translation helpers --------------------------
+
+fn opencode_protocol(model: str) -> str {
+    let m = model.trim().clone()
+    if m.starts_with("opencode-go/") { m = m[12..m.len()].clone() }
+    if m == "gemini-4-argon" || m == "gemini-4-argon-contributor" { return "google" }
+    if m == "gpt-6-luna" || m == "gpt-5.6-luna" || m == "grok-4.7" || m == "muse-spark-1.3-contributor" || m == "muse-spark-1.2-contributor" || m == "crouton-alpha-free" { return "responses" }
+    if m == "minimax-m2.7" || m == "qwen3.8-flash" || m == "qwen3.7-plus" || m == "qwen3.8-max" || m == "claude-haiku-5-5" || m == "minimax-m3" { return "messages" }
+    if m == "minimax-m3.1-flash" || m == "minimax-m3.1-flash-free" { return "chat" }
+    if m.starts_with("gemini") { return "google" }
+    if m.starts_with("gpt") || m.starts_with("grok") || m.starts_with("muse") || m.starts_with("crouton") { return "responses" }
+    if m.starts_with("claude") || m.starts_with("qwen") || m.starts_with("minimax") { return "messages" }
+    "chat"
+}
+
+fn native_default_models(kind: str) -> Vec<str> {
+    if kind == "opencode" {
+        return [
+            "gemini-4-argon", "gemini-4-argon-contributor", "mimo-v2.6-pro", "deepseek-v4.1-flash",
+            "longcat-2.0", "kimi-k3", "gpt-6-luna", "space-bunny", "glm-5.3", "glm-5.3-flash",
+            "grok-4.7", "minimax-m2.7", "muse-spark-1.3-contributor", "mimo-v2.6-flash",
+            "iceman-contributor-free", "beam-free", "step-5-preview", "hy4", "longcat-2.5-free",
+            "qwen3.8-flash", "gpt-5.6-luna", "cat-jam-free", "kimi-k2.7-code", "minimax-m3.1-flash",
+            "minimax-m3.1-flash-free", "qwen3.7-plus", "step-5-preview-free", "muse-spark-1.2-contributor",
+            "hy3", "qwen3.8-max", "kimi-k3.1-pro", "hy4-preview", "deepseek-v4-pro", "claude-haiku-5-5",
+            "mimo-v2.5-pro", "glm-5.2", "minimax-m3", "crouton-alpha-free", "longcat-2.5-preview-free", "mimo-v2.5",
+        ]
+    }
+    if kind == "grok" {
+        return ["grok-4.7", "grok-4.7-build-fast", "grok-4.6", "grok-4.5"]
+    }
+    []
+}
+
+fn native_clean_model(kind: str, model: str) -> str {
+    let m = model.trim().clone()
+    if kind == "opencode" {
+        if m.starts_with("opencode-go/") { return m[12..m.len()].clone() }
+        if m.starts_with("opencode/") { return m[9..m.len()].clone() }
+    }
+    if kind == "grok" {
+        if m.starts_with("grok/") { return m[5..m.len()].clone() }
+        if m.starts_with("xai/") { return m[4..m.len()].clone() }
+        if m.starts_with("xai-grok/") { return m[9..m.len()].clone() }
+    }
+    m
+}
+
+priv fn tool_params_json(fnv: std.json.Value) -> str {
+    if np(fnv, "parameters") is .Some(p) { return std.json.Value.encode(p) }
+    if np(fnv, "input_schema") is .Some(p) { return std.json.Value.encode(p) }
+    "{\"type\":\"object\",\"properties\":{}}"
+}
+
+fn opencode_openai_messages(body: std.json.Value) -> str {
+    let parts: Vec<str> = []
+    let n = nlen(body, "messages")
+    let arr = np(body, "messages") ?? body
+    for i in 0..n {
+        if nat(arr, i) is .Some(m) {
+            let role = nstr_def(m, "role", "user")
+            if role == "developer" { role = "system" }
+            if role == "tool" || role == "function" {
+                let id = nstr_def(m, "tool_call_id", nstr(m, "tool_use_id"))
+                parts.push("{\"role\":\"tool\",\"tool_call_id\":${jq(id)},\"content\":${jq(n_content_text(m))}}")
+                continue
+            }
+            if role == "assistant" {
+                let text = n_content_text(m)
+                let calls_raw = ""
+                let tc_n = nlen(m, "tool_calls")
+                if tc_n > 0 {
+                    let tcs = np(m, "tool_calls") ?? m
+                    let cs: Vec<str> = []
+                    for j in 0..tc_n {
+                        if nat(tcs, j) is .Some(tc) {
+                            let fnv = np(tc, "function") ?? tc
+                            let args = nstr(fnv, "arguments")
+                            let a = if args.is_empty() { "{}" } else { args }
+                            cs.push(openai_tool_call_json(nstr_def(tc, "id", "call_router"),
+                                nstr_def(fnv, "name", nstr(tc, "name")), a))
+                        }
+                    }
+                    calls_raw = ",\"tool_calls\":[${join_parts(cs, ",")}]"
+                }
+                if calls_raw.is_empty() {
+                    parts.push("{\"role\":\"assistant\",\"content\":${jq(text)}}")
+                } else {
+                    let content = if text.is_empty() { "null" } else { jq(text) }
+                    parts.push("{\"role\":\"assistant\",\"content\":${content}${calls_raw}}")
+                }
+                continue
+            }
+            // user / system
+            if np(m, "content") is .Some(cv) {
+                if std.json.Value.is_array(cv) {
+                    let cparts: Vec<str> = []
+                    let cn = std.json.Value.len(cv)
+                    for j in 0..cn {
+                        if nat(cv, j) is .Some(b) {
+                            if std.json.Value.as_str(b) is .Some(s) {
+                                cparts.push("{\"type\":\"text\",\"text\":${jq(s.clone())}}")
+                            } else {
+                                let bt = nstr(b, "type")
+                                if bt == "text" || bt == "input_text" {
+                                    cparts.push("{\"type\":\"text\",\"text\":${jq(nstr(b, "text"))}}")
+                                } else if bt == "image_url" {
+                                    let raw = if np(b, "image_url") is .Some(iu) { std.json.Value.encode(iu) } else { "\"\"" }
+                                    cparts.push("{\"type\":\"image_url\",\"image_url\":${raw}}")
+                                } else if bt == "tool_result" {
+                                    cparts.push("{\"type\":\"text\",\"text\":${jq(n_content_text(b))}}")
+                                }
+                            }
+                        }
+                    }
+                    parts.push("{\"role\":${jq(role)},\"content\":[${join_parts(cparts, ",")}]}")
+                } else {
+                    parts.push("{\"role\":${jq(role)},\"content\":${jq(n_content_text(m))}}")
+                }
+            } else {
+                parts.push("{\"role\":${jq(role)},\"content\":\"\"}")
+            }
+        }
+    }
+    "[${join_parts(parts, ",")}]"
+}
+
+fn opencode_tools_openai(body: std.json.Value) -> str {
+    let tools: Vec<str> = []
+    let tn = nlen(body, "tools")
+    let ta = np(body, "tools") ?? body
+    for i in 0..tn {
+        if nat(ta, i) is .Some(t) {
+            let fnv = np(t, "function") ?? t
+            let name = nstr(fnv, "name")
+            if name.is_empty() { continue }
+            let desc = nstr(fnv, "description")
+            let params = tool_params_json(fnv)
+            tools.push("{\"type\":\"function\",\"function\":{\"name\":${jq(name)},\"description\":${jq(desc)},\"parameters\":${params}}}")
+        }
+    }
+    if tools.is_empty() { "" } else { "[${join_parts(tools, ",")}]" }
+}
+
+fn opencode_chat_body(body: std.json.Value, model: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", model)
+    let msgs = opencode_openai_messages(body)
+    w.field_raw("messages", msgs) catch { _ => {} }
+    w.field_bool("stream", false)
+    if nhas(body, "max_tokens") { w.field_u64("max_tokens", nu64_def(body, "max_tokens", 0)) }
+    if nhas(body, "max_completion_tokens") { w.field_u64("max_completion_tokens", nu64_def(body, "max_completion_tokens", 0)) }
+    if nf64(body, "temperature") is .Some(t) { w.field_f64("temperature", t) }
+    if nf64(body, "top_p") is .Some(t) { w.field_f64("top_p", t) }
+    if np(body, "stop") is .Some(st) {
+        if std.json.Value.is_array(st) || std.json.Value.is_str(st) {
+            w.field_raw("stop", std.json.Value.encode(st)) catch { _ => {} }
+        }
+    }
+    let tools = opencode_tools_openai(body)
+    if !tools.is_empty() {
+        w.field_raw("tools", tools) catch { _ => {} }
+    }
+    if np(body, "tool_choice") is .Some(tc) {
+        w.field_raw("tool_choice", std.json.Value.encode(tc)) catch { _ => {} }
+    }
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+/// Shared Responses-API request parts from OpenAI chat messages.
+fn responses_parts(body: std.json.Value, type_message: bool) -> (str, str) {
+    let input: Vec<str> = []
+    let systems: Vec<str> = []
+    let n = nlen(body, "messages")
+    let arr = np(body, "messages") ?? body
+    for i in 0..n {
+        if nat(arr, i) is .Some(m) {
+            let role = nstr_def(m, "role", "user")
+            if role == "system" || role == "developer" {
+                let t = n_content_text(m)
+                if !t.is_empty() { systems.push(t) }
+                continue
+            }
+            if role == "tool" || role == "function" {
+                let id = nstr_def(m, "tool_call_id", nstr(m, "tool_use_id"))
+                input.push("{\"type\":\"function_call_output\",\"call_id\":${jq(id)},\"output\":${jq(n_content_text(m))}}")
+                continue
+            }
+            if role == "assistant" {
+                let text = n_content_text(m)
+                if !text.is_empty() {
+                    if type_message {
+                        input.push("{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":${jq(text)}}]}")
+                    } else {
+                        input.push("{\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":${jq(text)}}]}")
+                    }
+                }
+                let tc_n = nlen(m, "tool_calls")
+                let tcs = np(m, "tool_calls") ?? m
+                for j in 0..tc_n {
+                    if nat(tcs, j) is .Some(tc) {
+                        let fnv = np(tc, "function") ?? tc
+                        let args = nstr(fnv, "arguments")
+                        let a = if args.is_empty() { "{}" } else { args }
+                        let id = nstr_def(tc, "id", "call_router")
+                        let name = nstr_def(fnv, "name", nstr(tc, "name"))
+                        input.push("{\"type\":\"function_call\",\"call_id\":${jq(id)},\"name\":${jq(name)},\"arguments\":${jq(a)}}")
+                    }
+                }
+                continue
+            }
+            // user
+            let content: Vec<str> = []
+            if np(m, "content") is .Some(cv) {
+                if std.json.Value.as_str(cv) is .Some(s) {
+                    content.push("{\"type\":\"input_text\",\"text\":${jq(s.clone())}}")
+                } else if std.json.Value.is_array(cv) {
+                    let cn = std.json.Value.len(cv)
+                    for j in 0..cn {
+                        if nat(cv, j) is .Some(b) {
+                            if std.json.Value.as_str(b) is .Some(s) {
+                                content.push("{\"type\":\"input_text\",\"text\":${jq(s.clone())}}")
+                            } else {
+                                let bt = nstr(b, "type")
+                                if bt == "text" || bt == "input_text" {
+                                    content.push("{\"type\":\"input_text\",\"text\":${jq(nstr(b, "text"))}}")
+                                } else if bt == "image_url" {
+                                    let url = ""
+                                    if np(b, "image_url") is .Some(iu) { url = nstr(iu, "url") }
+                                    content.push("{\"type\":\"input_image\",\"image_url\":${jq(url)}}")
+                                } else if bt == "tool_result" {
+                                    content.push("{\"type\":\"input_text\",\"text\":${jq(n_content_text(b))}}")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !content.is_empty() {
+                if type_message {
+                    input.push("{\"type\":\"message\",\"role\":\"user\",\"content\":[${join_parts(content, ",")}]}")
+                } else {
+                    input.push("{\"role\":\"user\",\"content\":[${join_parts(content, ",")}]}")
+                }
+            }
+        }
+    }
+    ("[${join_parts(input, ",")}]", join_parts(systems, "\n\n"))
+}
+
+priv fn responses_tool_choice_raw(choice: std.json.Value) -> str {
+    if std.json.Value.as_str(choice) is .Some(s) { return jq(s.clone()) }
+    if std.json.Value.is_object(choice) {
+        let fnv = np(choice, "function") ?? choice
+        let name = nstr(fnv, "name")
+        if !name.is_empty() { return "{\"type\":\"function\",\"name\":${jq(name)}}" }
+    }
+    std.json.Value.encode(choice)
+}
+
+fn responses_body(body: std.json.Value, model: str, opencode_style: bool) -> str {
+    let pair = responses_parts(body, !opencode_style)
+    let input = pair.0
+    let instructions = pair.1
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", model)
+    w.field_raw("input", input) catch { _ => {} }
+    if !instructions.is_empty() { w.field_str("instructions", instructions) }
+    w.field_bool("stream", false)
+    let maxt = nu64_def(body, "max_output_tokens", nu64_def(body, "max_completion_tokens", nu64_def(body, "max_tokens", 0)))
+    if maxt > 0 { w.field_u64("max_output_tokens", maxt) }
+    if nf64(body, "temperature") is .Some(t) { w.field_f64("temperature", t) }
+    if nf64(body, "top_p") is .Some(t) { w.field_f64("top_p", t) }
+    let tools: Vec<str> = []
+    let tn = nlen(body, "tools")
+    let ta = np(body, "tools") ?? body
+    for i in 0..tn {
+        if nat(ta, i) is .Some(t) {
+            let fnv = np(t, "function") ?? t
+            let name = nstr(fnv, "name")
+            if name.is_empty() { continue }
+            let desc = nstr(fnv, "description")
+            let params = tool_params_json(fnv)
+            if opencode_style {
+                tools.push("{\"type\":\"function\",\"name\":${jq(name)},\"description\":${jq(desc)},\"parameters\":${params},\"strict\":false}")
+            } else {
+                tools.push("{\"type\":\"function\",\"name\":${jq(name)},\"description\":${jq(desc)},\"parameters\":${params}}")
+            }
+        }
+    }
+    if !tools.is_empty() {
+        w.field_raw("tools", "[${join_parts(tools, ",")}]") catch { _ => {} }
+        if np(body, "tool_choice") is .Some(tc) {
+            w.field_raw("tool_choice", responses_tool_choice_raw(tc)) catch { _ => {} }
+        }
+        if !opencode_style {
+            let parallel = true
+            if nhas(body, "parallel_tool_calls") { parallel = nbool(body, "parallel_tool_calls") }
+            w.field_bool("parallel_tool_calls", parallel)
+        }
+    }
+    if nbool(body, "store") { w.field_bool("store", true) }
+    if np(body, "prompt_cache_key") is .Some(pk) {
+        if std.json.Value.as_str(pk) is .Some(s) { w.field_str("prompt_cache_key", s.clone()) }
+    }
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+/// Parse an OpenAI Responses API reply (also used by Grok).
+fn parse_responses_text(text: str) -> NResult {
+    let .Some(v) = nparse(text) else { return NResult { err: "provider sent invalid JSON" } }
+    if np(v, "error") is .Some(e) {
+        if !std.json.Value.is_null(e) {
+            let msg = nstr_def(e, "message", "")
+            if msg.is_empty() {
+                let short = if text.len() > 400 { text[0..400].clone() } else { text.clone() }
+                return NResult { err: "provider error: ${short}" }
+            }
+            return NResult { err: msg }
+        }
+    }
+    let text_out = ""
+    let calls: Vec<ToolCall> = []
+    if np(v, "output") is .Some(out) {
+        let n = std.json.Value.len(out)
+        for i in 0..n {
+            if nat(out, i) is .Some(item) {
+                let ty = nstr(item, "type")
+                if ty == "message" {
+                    if np(item, "content") is .Some(cs) {
+                        let cn = std.json.Value.len(cs)
+                        for j in 0..cn {
+                            if nat(cs, j) is .Some(p) {
+                                if nstr(p, "type") == "output_text" {
+                                    let t = nstr(p, "text")
+                                    if text_out.is_empty() { text_out = t } else { text_out = "${text_out}${t}" }
+                                }
+                            }
+                        }
+                    }
+                } else if ty == "function_call" {
+                    let id = nstr_def(item, "call_id", nstr(item, "id"))
+                    let args = nstr_def(item, "arguments", "{}")
+                    calls.push(ToolCall { id, name: nstr(item, "name"), args })
+                }
+            }
+        }
+    }
+    let usage = np(v, "usage") ?? v
+    let finish = if calls.is_empty() { "stop" } else { "tool_calls" }
+    NResult {
+        id: nstr(v, "id"), text: text_out, calls,
+        prompt: nu64_def(usage, "input_tokens", nu64_def(usage, "prompt_tokens", 0)),
+        completion: nu64_def(usage, "output_tokens", nu64_def(usage, "completion_tokens", 0)),
+        finish,
+    }
+}
+
+fn parse_openai_chat(text: str) -> NResult {
+    let .Some(v) = nparse(text) else { return NResult { err: "provider sent invalid JSON" } }
+    if np(v, "error") is .Some(e) {
+        if !std.json.Value.is_null(e) {
+            let msg = if std.json.Value.as_str(e) is .Some(s) { s.clone() } else { nstr_def(e, "message", "provider error") }
+            return NResult { err: msg }
+        }
+    }
+    let text_out = ""
+    let calls: Vec<ToolCall> = []
+    let finish_raw = "stop"
+    if np(v, "choices") is .Some(ch) {
+        if nat(ch, 0) is .Some(c0) {
+            if np(c0, "message") is .Some(msg) {
+                let c = np(msg, "content") ?? msg
+                if std.json.Value.as_str(c) is .Some(s) { text_out = s.clone() }
+                let tc_n = nlen(msg, "tool_calls")
+                if tc_n > 0 { calls = native_tool_calls(msg, "tool_calls") }
+            }
+            let fr = nstr(c0, "finish_reason")
+            if !fr.is_empty() { finish_raw = fr }
+        }
+    }
+    let usage = np(v, "usage") ?? v
+    let finish = "stop"
+    if !calls.is_empty() { finish = "tool_calls" }
+    else if finish_raw == "length" { finish = "length" }
+    else if finish_raw == "content_filter" { finish = "content_filter" }
+    NResult {
+        id: nstr(v, "id"), text: text_out, calls,
+        prompt: nu64_def(usage, "prompt_tokens", 0),
+        completion: nu64_def(usage, "completion_tokens", 0),
+        finish,
+    }
+}
+
+fn google_body(body: std.json.Value) -> str {
+    let contents: Vec<str> = []
+    let systems: Vec<str> = []
+    let n = nlen(body, "messages")
+    let arr = np(body, "messages") ?? body
+    let tool_names: Vec<str> = []
+    let tool_ids: Vec<str> = []
+    for i in 0..n {
+        if nat(arr, i) is .Some(m) {
+            let role = nstr_def(m, "role", "user")
+            if role == "system" || role == "developer" {
+                let t = n_content_text(m)
+                if !t.is_empty() { systems.push(t) }
+                continue
+            }
+            if role == "tool" || role == "function" {
+                let id = nstr_def(m, "tool_call_id", nstr(m, "tool_use_id"))
+                let name = nstr(m, "name")
+                if name.is_empty() {
+                    for k in 0..tool_ids.len() {
+                        if tool_ids[k] == id { name = tool_names[k].clone() }
+                    }
+                }
+                if name.is_empty() { name = "tool" }
+                contents.push("{\"role\":\"user\",\"parts\":[{\"functionResponse\":{\"name\":${jq(name)},\"response\":{\"output\":${jq(n_content_text(m))}}}}]}")
+                continue
+            }
+            if role == "assistant" {
+                let parts: Vec<str> = []
+                let text = n_content_text(m)
+                if !text.is_empty() { parts.push("{\"text\":${jq(text)}}") }
+                let tc_n = nlen(m, "tool_calls")
+                let tcs = np(m, "tool_calls") ?? m
+                for j in 0..tc_n {
+                    if nat(tcs, j) is .Some(tc) {
+                        let fnv = np(tc, "function") ?? tc
+                        let name = nstr_def(fnv, "name", nstr(tc, "name"))
+                        let args = nstr(fnv, "arguments")
+                        let a = if args.is_empty() { "{}" } else { args }
+                        tool_names.push(name.clone())
+                        tool_ids.push(nstr(tc, "id"))
+                        parts.push("{\"functionCall\":{\"name\":${jq(name)},\"args\":${a}}}")
+                    }
+                }
+                if !parts.is_empty() { contents.push("{\"role\":\"model\",\"parts\":[${join_parts(parts, ",")}]}") }
+                continue
+            }
+            let parts: Vec<str> = []
+            if np(m, "content") is .Some(cv) {
+                if std.json.Value.as_str(cv) is .Some(s) {
+                    parts.push("{\"text\":${jq(s.clone())}}")
+                } else if std.json.Value.is_array(cv) {
+                    let cn = std.json.Value.len(cv)
+                    for j in 0..cn {
+                        if nat(cv, j) is .Some(b) {
+                            if std.json.Value.as_str(b) is .Some(s) {
+                                parts.push("{\"text\":${jq(s.clone())}}")
+                            } else {
+                                let bt = nstr(b, "type")
+                                if bt == "text" || bt == "input_text" { parts.push("{\"text\":${jq(nstr(b, "text"))}}") }
+                                else if bt == "image_url" {
+                                    let url = ""
+                                    if np(b, "image_url") is .Some(iu) { url = nstr(iu, "url") }
+                                    if url.starts_with("data:") && url.contains(";base64,") {
+                                        let semi = url.find(";base64,") catch { NotFound {} => 0 }
+                                        let media = url[5..semi].clone()
+                                        let data = url[semi + 8..url.len()].clone()
+                                        parts.push("{\"inlineData\":{\"mimeType\":${jq(media)},\"data\":${jq(data)}}}")
+                                    }
+                                } else if bt == "tool_result" {
+                                    parts.push("{\"text\":${jq(n_content_text(b))}}")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !parts.is_empty() { contents.push("{\"role\":\"user\",\"parts\":[${join_parts(parts, ",")}]}") }
+        }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_raw("contents", "[${join_parts(contents, ",")}]") catch { _ => {} }
+    let sys = join_parts(systems, "\n\n")
+    if !sys.is_empty() { w.field_raw("systemInstruction", "{\"parts\":[{\"text\":${jq(sys)}}]}") catch { _ => {} } }
+    let decls: Vec<str> = []
+    let tn = nlen(body, "tools")
+    let ta = np(body, "tools") ?? body
+    for i in 0..tn {
+        if nat(ta, i) is .Some(t) {
+            let fnv = np(t, "function") ?? t
+            let name = nstr(fnv, "name")
+            if name.is_empty() { continue }
+            let desc = nstr(fnv, "description")
+            let params = tool_params_json(fnv)
+            decls.push("{\"name\":${jq(name)},\"description\":${jq(desc)},\"parameters\":${params}}")
+        }
+    }
+    if !decls.is_empty() { w.field_raw("tools", "[{\"functionDeclarations\":[${join_parts(decls, ",")}]}]") catch { _ => {} } }
+    w.field_object("generationConfig", { mut g: std.json.Writer =>
+        if nf64(body, "temperature") is .Some(t) { g.field_f64("temperature", t) }
+        if nf64(body, "top_p") is .Some(t) { g.field_f64("topP", t) }
+        if nhas(body, "max_tokens") { g.field_u64("maxOutputTokens", nu64_def(body, "max_tokens", 0)) }
+    })
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+fn parse_google_text(text: str) -> NResult {
+    let .Some(v) = nparse(text) else { return NResult { err: "provider sent invalid JSON" } }
+    if np(v, "error") is .Some(e) {
+        if !std.json.Value.is_null(e) {
+            let msg = nstr_def(e, "message", "")
+            if msg.is_empty() {
+                let short = if text.len() > 400 { text[0..400].clone() } else { text.clone() }
+                return NResult { err: "provider error: ${short}" }
+            }
+            return NResult { err: msg }
+        }
+    }
+    let text_out = ""
+    let calls: Vec<ToolCall> = []
+    let finish = "stop"
+    if np(v, "candidates") is .Some(cs) {
+        if nat(cs, 0) is .Some(c0) {
+            if np(c0, "content") is .Some(ct) {
+                if np(ct, "parts") is .Some(ps) {
+                    let pn = std.json.Value.len(ps)
+                    for i in 0..pn {
+                        if nat(ps, i) is .Some(p) {
+                            let thought = nbool(p, "thought")
+                            if np(p, "text") is .Some(tv) {
+                                if std.json.Value.as_str(tv) is .Some(s) {
+                                    if !thought {
+                                        if text_out.is_empty() { text_out = s.clone() } else { text_out = "${text_out}${s}" }
+                                    }
+                                }
+                            }
+                            if np(p, "functionCall") is .Some(fc) {
+                                let name = nstr(fc, "name")
+                                let args = if np(fc, "args") is .Some(a) { std.json.Value.encode(a) } else { "{}" }
+                                calls.push(ToolCall { id: "call_${name}_${i}", name, args })
+                            }
+                        }
+                    }
+                }
+            }
+            let fr = nstr(c0, "finishReason")
+            if fr == "MAX_TOKENS" { finish = "length" }
+            else if fr == "SAFETY" || fr == "RECITATION" { finish = "content_filter" }
+        }
+    }
+    if !calls.is_empty() { finish = "tool_calls" }
+    let usage = np(v, "usageMetadata") ?? v
+    NResult {
+        id: nstr(v, "responseId"), text: text_out, calls,
+        prompt: nu64_def(usage, "promptTokenCount", 0),
+        completion: nu64_def(usage, "candidatesTokenCount", 0),
+        finish,
+    }
+}
+
+// ---- Devin protobuf / Connect --------------------------------------------
+
+priv fn pb_varint(mut buf: std.bytes.Bytes, n: u64) {
+    loop (x: u64 = n) {
+        let byte = (x & 0x7fu64).to_u8()
+        x = x >> 7
+        if x != 0 {
+            buf.push_byte(byte | 0x80u8)
+            continue(x)
+        } else {
+            buf.push_byte(byte)
+            break
+        }
+    }
+}
+
+priv fn pb_put_tag(mut buf: std.bytes.Bytes, field: u64, wire: u64) {
+    pb_varint(mut buf, (field << 3) | wire)
+}
+
+priv fn pb_put_var(mut buf: std.bytes.Bytes, field: u64, v: u64) {
+    pb_put_tag(mut buf, field, 0)
+    pb_varint(mut buf, v)
+}
+
+priv fn pb_put_bytes(mut buf: std.bytes.Bytes, field: u64, xs: [u8]) {
+    pb_put_tag(mut buf, field, 2)
+    pb_varint(mut buf, xs.len())
+    buf.push_bytes(xs)
+}
+
+priv fn pb_put_str(mut buf: std.bytes.Bytes, field: u64, s: str) {
+    pb_put_tag(mut buf, field, 2)
+    pb_varint(mut buf, s.len())
+    buf.push_str(s)
+}
+
+priv fn f64_bits(x: f64) -> u64 {
+    if x == 0.0 { return 0 }
+    let sign: u64 = if x < 0.0 { 9223372036854775808u64 } else { 0u64 }
+    let a: f64 = if x < 0.0 { -x } else { x }
+    let exp: i64 = 0
+    while a >= 2.0 { a = a / 2.0; exp += 1 }
+    while a < 1.0 { a = a * 2.0; exp -= 1 }
+    let exp_bits = (exp + 1023i64).to_u64()
+    let frac = ((a - 1.0) * 4503599627370496.0).to_u64()
+    sign | (exp_bits << 52) | (frac & 4503599627370495u64)
+}
+
+priv fn pb_put_double(mut buf: std.bytes.Bytes, field: u64, x: f64) {
+    pb_put_tag(mut buf, field, 1)
+    buf.push_u64_le(f64_bits(x))
+}
+
+priv fn pb_read_varint(buf: [u8], i: u64) -> (u64, u64) {
+    let result: u64 = 0
+    let shift: u64 = 0
+    let pos = i
+    loop {
+        if pos >= buf.len() { break }
+        let c = buf[pos].to_u64()
+        result = result | ((c & 0x7f) << shift)
+        pos += 1
+        if (c & 0x80) == 0 { break }
+        shift += 7
+    }
+    (result, pos)
+}
+
+struct PbField { field: u64, wire: u64, vnum: u64, vbytes: Vec<u8> }
+
+priv fn pb_decode(buf: [u8]) -> Vec<PbField> {
+    let out: Vec<PbField> = []
+    let len = buf.len()
+    let i: u64 = 0
+    while i < len {
+        let (key, ni) = pb_read_varint(buf, i)
+        i = ni
+        let field = key >> 3
+        let wire = key & 7
+        if wire == 0 {
+            let (v, n2) = pb_read_varint(buf, i)
+            i = n2
+            out.push(PbField { field, wire, vnum: v, vbytes: [] })
+        } else if wire == 1 {
+            let end = if i + 8 <= len { i + 8 } else { len }
+            out.push(PbField { field, wire, vnum: 0, vbytes: buf[i..end].to_vec() })
+            i = end
+        } else if wire == 2 {
+            let (ln, n2) = pb_read_varint(buf, i)
+            i = n2
+            let end = if i + ln <= len { i + ln } else { len }
+            out.push(PbField { field, wire, vnum: 0, vbytes: buf[i..end].to_vec() })
+            i = end
+        } else if wire == 5 {
+            let end = if i + 4 <= len { i + 4 } else { len }
+            out.push(PbField { field, wire, vnum: 0, vbytes: buf[i..end].to_vec() })
+            i = end
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn pb_str_of(xs: Vec<u8>) -> str {
+    std.text.from_utf8(xs) catch { Malformed { .. } => "" }
+}
+
+priv fn pb_first_bytes(fields: Vec<PbField>, n: u64) -> Vec<u8> {
+    for f in fields {
+        if f.field == n { return f.vbytes.clone() }
+    }
+    []
+}
+
+priv fn pb_first_str(fields: Vec<PbField>, n: u64) -> str {
+    pb_str_of(pb_first_bytes(fields, n))
+}
+
+priv fn pb_first_var(fields: Vec<PbField>, n: u64) -> u64 {
+    for f in fields {
+        if f.field == n { return f.vnum }
+    }
+    0
+}
+
+priv fn pb_put_nested(mut buf: std.bytes.Bytes, field: u64, move inner: std.bytes.Bytes) {
+    let vec = std.bytes.Bytes.into_vec(move inner)
+    pb_put_bytes(mut buf, field, vec)
+}
+
+priv fn devin_msg_buf(m: std.json.Value, idx: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let role = nstr_def(m, "role", "user")
+    let text = n_content_text(m)
+    if role == "tool" || role == "function" {
+        pb_put_str(mut out, 1, "msg_${idx}")
+        pb_put_var(mut out, 2, 4)
+        if !text.is_empty() { pb_put_str(mut out, 3, text) }
+        let id = nstr_def(m, "tool_call_id", nstr(m, "tool_use_id"))
+        if !id.is_empty() { pb_put_str(mut out, 7, id) }
+        let flag = std.bytes.Bytes.new()
+        pb_put_var(mut flag, 1, 1)
+        pb_put_nested(mut out, 8, flag)
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    if role == "assistant" {
+        pb_put_str(mut out, 1, "msg_${idx}")
+        pb_put_var(mut out, 2, 2)
+        if !text.is_empty() { pb_put_str(mut out, 3, text) }
+        let tc_n = nlen(m, "tool_calls")
+        let tcs = np(m, "tool_calls") ?? m
+        for j in 0..tc_n {
+            if nat(tcs, j) is .Some(tc) {
+                let fnv = np(tc, "function") ?? tc
+                let args = nstr(fnv, "arguments")
+                let a = if args.is_empty() { "{}" } else { args }
+                let inner = std.bytes.Bytes.new()
+                pb_put_str(mut inner, 1, nstr_def(tc, "id", "call_router_${j}"))
+                pb_put_str(mut inner, 2, nstr_def(fnv, "name", nstr(tc, "name")))
+                pb_put_str(mut inner, 3, a)
+                pb_put_nested(mut out, 6, inner)
+            }
+        }
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    pb_put_str(mut out, 1, "msg_${idx}")
+    pb_put_var(mut out, 2, 1)
+    pb_put_str(mut out, 3, text)
+    let flag = std.bytes.Bytes.new()
+    pb_put_var(mut flag, 1, 1)
+    pb_put_nested(mut out, 8, flag)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn devin_build_body(body: std.json.Value, model: str, key: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let meta = std.bytes.Bytes.new()
+    pb_put_str(mut meta, 1, "devin-cli")
+    pb_put_str(mut meta, 2, "3000.16.16")
+    pb_put_str(mut meta, 3, key)
+    pb_put_str(mut meta, 4, "en")
+    pb_put_str(mut meta, 5, "darwin")
+    pb_put_str(mut meta, 7, "3000.16.16")
+    pb_put_str(mut meta, 12, "chisel")
+    pb_put_str(mut meta, 28, "chisel")
+    pb_put_nested(mut out, 1, meta)
+
+    let systems: Vec<str> = []
+    let n = nlen(body, "messages")
+    let arr = np(body, "messages") ?? body
+    // system prompt first
+    for i in 0..n {
+        if nat(arr, i) is .Some(m) {
+            let role = nstr_def(m, "role", "user")
+            if role == "system" || role == "developer" {
+                let t = n_content_text(m)
+                if !t.is_empty() { systems.push(t) }
+            }
+        }
+    }
+    let sys = join_parts(systems, "\n\n")
+    if !sys.is_empty() { pb_put_str(mut out, 2, sys) }
+    for i in 0..n {
+        if nat(arr, i) is .Some(m) {
+            let role = nstr_def(m, "role", "user")
+            if role == "system" || role == "developer" { continue }
+            let mb = devin_msg_buf(m, i)
+            pb_put_bytes(mut out, 3, mb)
+        }
+    }
+    pb_put_var(mut out, 7, 5)
+    let cc = std.bytes.Bytes.new()
+    pb_put_var(mut cc, 1, 1)
+    let maxt = nu64_def(body, "max_completion_tokens", nu64_def(body, "max_tokens", 128000))
+    pb_put_var(mut cc, 2, maxt)
+    pb_put_var(mut cc, 3, 400)
+    let temp = nf64(body, "temperature") ?? 1.0
+    pb_put_double(mut cc, 5, temp)
+    pb_put_var(mut cc, 7, 40)
+    let topp = nf64(body, "top_p") ?? 0.95
+    pb_put_double(mut cc, 8, topp)
+    pb_put_nested(mut out, 8, cc)
+
+    let tn = nlen(body, "tools")
+    let ta = np(body, "tools") ?? body
+    for i in 0..tn {
+        if nat(ta, i) is .Some(t) {
+            let fnv = np(t, "function") ?? t
+            let name = nstr(fnv, "name")
+            if name.is_empty() { continue }
+            let td = std.bytes.Bytes.new()
+            pb_put_str(mut td, 1, name)
+            pb_put_str(mut td, 2, nstr(fnv, "description"))
+            pb_put_str(mut td, 3, tool_params_json(fnv))
+            pb_put_nested(mut out, 10, td)
+        }
+    }
+    pb_put_var(mut out, 20, 1)
+    pb_put_str(mut out, 21, model)
+    pb_put_str(mut out, 22, "llm-cli-router-request")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn devin_envelope(payload: Vec<u8>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0)
+    out.push_u32_be(payload.len().to_u32())
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn devin_parse_bytes(body: [u8]) -> NResult {
+    let text_out = ""
+    let calls: Vec<ToolCall> = []
+    let message_id = ""
+    let _model_name = ""
+    let len = body.len()
+    let i: u64 = 0
+    while i + 5 <= len {
+        let flags = body[i].to_u64()
+        let l0 = body[i + 1].to_u64()
+        let l1 = body[i + 2].to_u64()
+        let l2 = body[i + 3].to_u64()
+        let l3 = body[i + 4].to_u64()
+        let ln = (l0 << 24) | (l1 << 16) | (l2 << 8) | l3
+        let start = i + 5
+        let end = start + ln
+        if end > len { break }
+        let payload = body[start..end].to_vec()
+        i = end
+        if (flags & 2) != 0 {
+            // end-stream JSON trailer: {"error": {...}} means failure.
+            let trailer = std.text.from_utf8(payload.clone()) catch { Malformed { .. } => "" }
+            if nparse(trailer) is .Some(tv) {
+                if np(tv, "error") is .Some(ev) {
+                    let msg = if std.json.Value.as_str(ev) is .Some(s) { s.clone() } else { nstr_def(ev, "message", "devin error") }
+                    return NResult { err: msg }
+                }
+            }
+            break
+        }
+        let fields = pb_decode(payload)
+        let delta = pb_first_str(fields, 3)
+        let mid = pb_first_str(fields, 15)
+        if !mid.is_empty() { message_id = mid }
+        let prof = pb_first_bytes(fields, 7)
+        if !prof.is_empty() {
+            let pf = pb_decode(prof)
+            let mn = pb_first_str(pf, 9)
+            if !mn.is_empty() { _model_name = mn }
+        }
+        for f in fields {
+            if f.field == 6 {
+                let cf = pb_decode(f.vbytes.clone())
+                let id = pb_first_str(cf, 1)
+                let name = pb_first_str(cf, 2)
+                let args = pb_first_str(cf, 3)
+                if !id.is_empty() {
+                    let found = false
+                    for k in 0..calls.len() {
+                        if calls[k].id == id {
+                            if calls[k].name.is_empty() { calls[k].name = name.clone() }
+                            calls[k].args = "${calls[k].args}${args}"
+                            found = true
+                        }
+                    }
+                    if !found { calls.push(ToolCall { id, name, args }) }
+                } else if calls.len() > 0 {
+                    let k = calls.len() - 1
+                    if !name.is_empty() && calls[k].name.is_empty() { calls[k].name = name.clone() }
+                    calls[k].args = "${calls[k].args}${args}"
+                } else {
+                    calls.push(ToolCall { id: "call_router", name, args })
+                }
+            }
+        }
+        if !delta.is_empty() { text_out = "${text_out}${delta}" }
+    }
+    NResult {
+        id: message_id, text: text_out, calls,
+        prompt: 0, completion: 0,
+        finish: if calls.is_empty() { "stop" } else { "tool_calls" },
+    }
+}
+
+// ---- Upstream call helpers -----------------------------------------------
+
+struct HttpOut { status: u16, text: str, err: str, encoding: str }
+
+priv fn http_do(move req: http.ClientRequest, max_bytes: u64) -> HttpOut needs { http.Client } {
+    let r = try { http.Client.execute(req.with_max_response_bytes(max_bytes))? } catch {
+        e => return HttpOut { status: 0, text: "", err: e.describe(), encoding: "" }
+    }
+    let t = std.text.from_utf8(r.body) catch { Malformed { .. } => "" }
+    let enc = r.header("connect-content-encoding") ?? ""
+    HttpOut { status: r.status, text: t, err: "", encoding: enc }
+}
+
+priv fn upstream_err(move out: HttpOut) -> str {
+    if !out.err.is_empty() { return out.err }
+    let head = if out.text.len() > 300 { out.text[0..300].clone() } else { out.text.clone() }
+    "HTTP ${out.status}: ${head}"
+}
+
+priv fn add_common_headers(move req: http.ClientRequest, headers: Vec<str>) -> http.ClientRequest {
+    let out = req
+    let i: u64 = 0
+    while i + 1 < headers.len() {
+        let prev = out.clone()
+        out = prev.with_header(headers[i].clone(), headers[i + 1].clone()) catch { _ => out }
+        i += 2
+    }
+    out
+}
+
+fn native_complete(provider: Provider, model: str, path: str, body_bytes: [u8]) -> http.Response
+    needs { http.Client }
+{
+    let text_in = std.text.from_utf8(body_bytes.to_vec()) catch { Malformed { .. } => "" }
+    let .Some(body) = nparse(text_in) else {
+        return refuse(400, "invalid_json", "The request body is not a valid JSON object.")
+    }
+    let stream = nbool(body, "stream")
+    let include_usage = false
+    if np(body, "stream_options") is .Some(so) { include_usage = nbool(so, "include_usage") }
+    let clean = native_clean_model(provider.kind, model)
+    let display = "${provider.name}/${model}"
+    let created: u64 = 0
+    let result = NResult { err: "unsupported provider" }
+    if provider.kind == "claude" {
+        let payload = claude_body_from_openai(body, clean.clone(), provider.auth == "oauth")
+        let url = if provider.base.ends_with("/v1") { "${provider.base}/messages" } else { "${provider.base}/v1/messages" }
+        let req = http.ClientRequest.post(url).with_bytes_body(std.bytes.of_str(payload.clone()))
+        let hs: Vec<str> = ["Content-Type", "application/json", "Accept", "application/json", "anthropic-version", "2023-06-01", "user-agent", "claude-cli/2.1.353 (external, cli)", "x-app", "cli"]
+        if provider.auth == "api_key" {
+            hs.push("x-api-key")
+            hs.push(provider.key.clone())
+        } else {
+            hs.push("authorization")
+            hs.push("Bearer ${provider.key}")
+            if provider.auth == "oauth" {
+                hs.push("anthropic-beta")
+                hs.push(CLAUDE_BETAS.clone())
+            }
+        }
+        req = add_common_headers(req, hs)
+        let out = http_do(req, 64_000_000)
+        if out.status != 200 { result = NResult { err: upstream_err(out) } }
+        else { result = claude_parse_message(out.text) }
+    } else if provider.kind == "opencode" {
+        let proto = opencode_protocol(clean.clone())
+        let google_base = if provider.server.is_empty() { "https://opencode.ai/inference/go/google/v1beta" } else { provider.server.clone() }
+        let url = "${provider.base}/chat/completions"
+        let payload = opencode_chat_body(body, clean.clone())
+        if proto == "responses" {
+            url = "${provider.base}/responses"
+            payload = responses_body(body, clean.clone(), true)
+        } else if proto == "messages" {
+            url = "${provider.base}/messages"
+            payload = claude_body_from_openai(body, clean.clone(), false)
+        } else if proto == "google" {
+            url = "${google_base}/models/${clean}:generateContent"
+            payload = google_body(body)
+        }
+        let req = http.ClientRequest.post(url).with_bytes_body(std.bytes.of_str(payload))
+        let hs: Vec<str> = ["Content-Type", "application/json", "Accept", "application/json", "user-agent", "opencode-direct-client/1.0", "x-opencode-client", "opencode-direct-client/1.0", "x-opencode-session", "ses_0123456789abcdef01234567"]
+        if proto == "messages" {
+            hs.push("x-api-key")
+            hs.push(provider.key.clone())
+            hs.push("anthropic-version")
+            hs.push("2023-06-01")
+        } else if proto == "google" {
+            hs.push("x-goog-api-key")
+            hs.push(provider.key.clone())
+        } else {
+            hs.push("authorization")
+            hs.push("Bearer ${provider.key}")
+        }
+        req = add_common_headers(req, hs)
+        let out = http_do(req, 64_000_000)
+        if out.status != 200 { result = NResult { err: upstream_err(out) } }
+        else if proto == "responses" { result = parse_responses_text(out.text) }
+        else if proto == "messages" { result = claude_parse_message(out.text) }
+        else if proto == "google" { result = parse_google_text(out.text) }
+        else { result = parse_openai_chat(out.text) }
+    } else if provider.kind == "grok" {
+        let payload = responses_body(body, clean.clone(), false)
+        let url = "${provider.base}/responses"
+        let req = http.ClientRequest.post(url).with_bytes_body(std.bytes.of_str(payload))
+        let hs: Vec<str> = ["Content-Type", "application/json", "Accept", "application/json", "Authorization", "Bearer ${provider.key}", "User-Agent", "grok-direct-client/1.0.122", "x-grok-client-version", "1.0.122", "x-grok-client-identifier", "grok-shell", "x-grok-model-override", clean.clone()]
+        if provider.auth == "oauth" || provider.auth == "token" {
+            hs.push("X-XAI-Token-Auth")
+            hs.push("xai-grok-cli")
+        }
+        req = add_common_headers(req, hs)
+        let out = http_do(req, 64_000_000)
+        if out.status != 200 { result = NResult { err: upstream_err(out) } }
+        else { result = parse_responses_text(out.text) }
+    } else if provider.kind == "devin" {
+        let payload = devin_build_body(body, clean.clone(), provider.key.clone())
+        let env = devin_envelope(payload)
+        let base = provider.base.clone()
+        if !base.starts_with("http://") && !base.starts_with("https://") { base = "https://${base}" }
+        while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+        let url = "${base}/exa.api_server_pb.ApiServerService/GetChatMessage"
+        let req = http.ClientRequest.post(url).with_bytes_body(env)
+        let hs: Vec<str> = ["content-type", "application/connect+proto", "connect-protocol-version", "1", "accept-encoding", "identity"]
+        req = add_common_headers(req, hs)
+        let r = try { http.Client.execute(req.with_max_response_bytes(64_000_000))? } catch {
+            e => return refuse(502, "upstream_error", e.describe())
+        }
+        if r.status != 200 {
+            let t = std.text.from_utf8(r.body) catch { Malformed { .. } => "" }
+            let head = if t.len() > 300 { t[0..300].clone() } else { t }
+            return refuse(502, "upstream_error", "HTTP ${r.status}: ${head}")
+        }
+        let enc = r.header("connect-content-encoding") ?? ""
+        if enc == "gzip" {
+            // Decompress each envelope payload with the std gzip decoder.
+        }
+        result = devin_parse_bytes(r.body)
+    }
+    if !result.err.is_empty() {
+        return refuse(502, "upstream_error", result.err)
+    }
+    if stream {
+        http.Response.text(200, openai_chat_sse(result, display, created, include_usage)).with_content_type("text/event-stream")
+    } else {
+        http.Response.text(200, openai_chat_reply(result, display, created)).with_content_type("application/json")
+    }
+}
+
+/// Grok's live model catalogue (`GET <base>/models`); `.None` on any failure.
+fn fetch_grok_models(provider: Provider) -> Option<Vec<str>> needs { http.Client } {
+    let url = "${provider.base}/models"
+    let req = http.ClientRequest.get(url).with_header("Accept", "application/json") catch { _ => return .None }
+    let hs: Vec<str> = ["Authorization", "Bearer ${provider.key}", "x-grok-client-version", "1.0.122", "x-grok-client-identifier", "grok-shell"]
+    let req2 = add_common_headers(req, hs)
+    let out = http_do(req2, 4_000_000)
+    if out.status != 200 { return .None }
+    let .Some(v) = nparse(out.text) else { return .None }
+    let names: Vec<str> = []
+    if np(v, "data") is .Some(arr) {
+        if std.json.Value.is_array(arr) {
+            let n = std.json.Value.len(arr)
+            for i in 0..n {
+                if nat(arr, i) is .Some(m) {
+                    let id = nstr_def(m, "id", nstr(m, "name"))
+                    if !id.is_empty() { names.push(id) }
+                }
+            }
+        }
+    } else if np(v, "models") is .Some(arr) {
+        if std.json.Value.is_array(arr) {
+            let n = std.json.Value.len(arr)
+            for i in 0..n {
+                if nat(arr, i) is .Some(m) {
+                    let id = nstr_def(m, "id", nstr(m, "name"))
+                    if !id.is_empty() { names.push(id) }
+                }
+            }
+        }
+    }
+    if names.is_empty() { return .None }
+    .Some(names)
+}

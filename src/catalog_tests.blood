@@ -1,0 +1,101 @@
+namespace llm_cli_router
+
+priv fn cat_provider(name: str, move models: Vec<str>, available: bool) -> Provider {
+    Provider { name: name.clone(), base: "http://127.0.0.1:9/v1", key: "", models, available }
+}
+
+priv fn cat_swap(raw: str, model: str) -> Option<str> {
+    let bytes = std.bytes.of_str(raw)
+    try {
+        let .Some(spot) = find_model(bytes)? else { return .None }
+        .Some(std.text.from_utf8(with_model(bytes, spot, model))?)
+    } catch {
+        std.json.Bad { .. } => .None,
+        Malformed { .. } => .None,
+    }
+}
+
+test "/v1/models lists ready providers with provider/model ids, keeping openrouter ids" {
+    let a: Vec<str> = ["alpha", "beta"]
+    let or: Vec<str> = ["openrouter/auto", "meta/llama"]
+    let dead: Vec<str> = ["gone"]
+    let ps: Vec<Provider> = [
+        cat_provider("fake", move a, true),
+        cat_provider("openrouter", move or, true),
+        cat_provider("dead", move dead, false),
+    ]
+    let reply = models_reply(ps)
+    assert reply.contains("{\"object\":\"list\"")
+    assert reply.contains("{\"id\":\"fake/alpha\",\"object\":\"model\",\"owned_by\":\"fake\"}")
+    assert reply.contains("{\"id\":\"fake/beta\",\"object\":\"model\",\"owned_by\":\"fake\"}")
+    assert reply.contains("{\"id\":\"openrouter/auto\",\"object\":\"model\",\"owned_by\":\"openrouter\"}")
+    assert reply.contains("{\"id\":\"openrouter/meta/llama\",\"object\":\"model\",\"owned_by\":\"openrouter\"}")
+    assert !reply.contains("dead/")
+    assert !reply.contains("fake/openrouter")
+}
+
+test "empty and unavailable providers produce empty catalog lists" {
+    let dead: Vec<str> = ["m"]
+    let ps: Vec<Provider> = [cat_provider("dead", move dead, false)]
+    assert models_reply(ps).contains("\"data\":[]")
+    assert model_providers_reply(ps).contains("\"data\":[]")
+    assert providers_reply(ps).contains("\"available\":false")
+}
+
+test "catalog endpoints keep provider order and skip unavailable providers" {
+    let a: Vec<str> = ["shared", "only-a"]
+    let b: Vec<str> = ["shared", "only-b"]
+    let c: Vec<str> = ["shared"]
+    let ps: Vec<Provider> = [
+        cat_provider("alpha", move a, true),
+        cat_provider("beta", move b, true),
+        cat_provider("gamma", move c, false),
+    ]
+    let reply = model_providers_reply(ps)
+    assert reply.contains("{\"model\":\"shared\",\"providers\":[{\"provider\":\"alpha\",\"id\":\"alpha/shared\",\"available\":true},{\"provider\":\"beta\",\"id\":\"beta/shared\",\"available\":true}]}")
+    assert reply.contains("{\"model\":\"only-b\",\"providers\":[{\"provider\":\"beta\",\"id\":\"beta/only-b\",\"available\":true}]}")
+    assert !reply.contains("gamma")
+    let ep = endpoints_reply(ps, "alpha", "shared") ?? ""
+    assert ep.contains("\"id\":\"alpha/shared\"")
+    assert ep.contains("\"provider_name\":\"alpha\"")
+    assert endpoints_reply(ps, "gamma", "shared").is_none()
+}
+
+test "tool calls, tools, streaming flag and usage survive the model swap byte-exact" {
+    let raw = "{ \"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\",\"properties\":{\"model\":{\"type\":\"string\"}}}}}], \"model\" : \"claude/claude-sonnet-5-5\" ,\"stream\":true,\"stream_options\":{\"include_usage\":true},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_choice\":\"auto\"}"
+    let want = "{ \"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\",\"properties\":{\"model\":{\"type\":\"string\"}}}}}], \"model\" : \"claude-sonnet-5-5\" ,\"stream\":true,\"stream_options\":{\"include_usage\":true},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_choice\":\"auto\"}"
+    let got = cat_swap(raw, "claude-sonnet-5-5") ?? ""
+    assert got == want
+}
+
+test "tool result turns and image parts keep their bytes" {
+    let raw = "{\"model\":\"opencode/deepseek-v4.1-flash\",\"messages\":[{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Chennai\\\"}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"call_1\",\"content\":\"{\\\"temp\\\":31}\"},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"and this?\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,AAAA\"}}]}],\"temperature\":0.2}"
+    let want = "{\"model\":\"deepseek-v4.1-flash\",\"messages\":[{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Chennai\\\"}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"call_1\",\"content\":\"{\\\"temp\\\":31}\"},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"and this?\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,AAAA\"}}]}],\"temperature\":0.2}"
+    let got = cat_swap(raw, "deepseek-v4.1-flash") ?? ""
+    assert got == want
+}
+
+test "normalize_models strips provider and provider-go prefixes only" {
+    let ids: Vec<str> = ["opencode-go/grok-4.7", "opencode/kimi-k3", "other/x", "plain"]
+    assert normalize_models("opencode", move ids) == ["grok-4.7", "kimi-k3", "other/x", "plain"]
+    let ids2: Vec<str> = ["claude/claude-sonnet-5-5"]
+    assert normalize_models("claude", move ids2) == ["claude-sonnet-5-5"]
+}
+
+test "exclude models matches exact provider/model and bare model names" {
+    let excluded: Vec<str> = ["claude/claude-sonnet-5-5", "kimi-k3"]
+    assert model_excluded(excluded, "claude", "claude-sonnet-5-5")
+    assert !model_excluded(excluded, "opencode", "claude-sonnet-5-5")
+    assert model_excluded(excluded, "opencode", "kimi-k3")
+    assert model_excluded(excluded, "grok", "kimi-k3")
+    assert !model_excluded(excluded, "grok", "grok-4.7")
+}
+
+test "the connect page is self-contained and mentions the base URL, models and tools" {
+    let html = page()
+    assert html.contains("llm-cli-router")
+    assert html.contains("BASE/v1")
+    assert html.contains("provider/model")
+    assert html.contains("tools")
+    assert !html.contains("LLM_CLI_ROUTER_API_KEY")
+}
