@@ -21,7 +21,7 @@ It fronts the four local AI CLI providers (Claude, Devin, OpenCode, Grok) native
 ## Deploy state (2027-01-02)
 - Tag `v0.1.0` is pushed; the GitHub release `v0.1.0` exists with `llm-cli-router-darwin-arm64` and `SHA256SUMS.txt`.
 - CI (`.github/workflows/ci.yml` and the release workflow check/test/build stage) passed with Blood tests and the npm package smoke test. The workflows no longer call the removed Python tests.
-- npm publish is the only remaining deploy step: it failed with E404 because npm only allows a Trusted Publisher for an existing package. Publish `0.1.0` once by hand with `npm publish --access public` (browser OTP required on this account), then add the Trusted Publisher on npmjs.com (`muthuishere`, `llm-cli-router`, workflow `release.yml`, environment `npm`) for later tags.
+- npm publish is the only remaining deploy step: it failed with E404 because npm only allows a Trusted Publisher for an existing package. The npm onboarding skill (`npm-onboard.sh check --dir .`) reports the repo ready and the next step `first`; its dry run copies the package to a temp dir at version `0.0.1`, runs `npm publish --provenance=false --access public`, then `npm trust github llm-cli-router --file release.yml --repo muthuishere/llm-cli-router --allow-publish`. By npm policy and the skill, that first publish opens npm's own sign-in/2FA prompt in an owner terminal (`--yes`), which an agent must not run. No npm token and no deemed-company token is used or read. After that, `gh workflow run release.yml -f tag=v0.1.0` publishes `0.1.0` with OIDC provenance.
 
 ## Start it
 ```sh
