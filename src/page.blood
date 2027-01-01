@@ -49,6 +49,6 @@ fn page() -> str {
     s.push("<script>\n")
     s.push("document.querySelectorAll(\"pre,code\").forEach(function(e){e.textContent=e.textContent.split(\"BASE\").join(location.origin).split(\"MODEL\").join(\"provider/model\")});\n")
     s.push("document.getElementById(\"go\").onclick=async function(){var l=document.getElementById(\"list\");l.textContent=\"Loading\";try{var r=await fetch(\"/v1/models\",{headers:{Authorization:\"Bearer \"+document.getElementById(\"key\").value}});var j=await r.json();l.textContent=\"\";if(!r.ok){l.textContent=j.error.message;return}j.data.forEach(function(m){var d=document.createElement(\"div\");d.textContent=m.id;l.append(d)})}catch(e){l.textContent=\"Could not load the models\"}};\n")
-    s.push("</script></html>\n")
+    s.push("</script><p><small><strong>Experimental software.</strong> Anthropic does not permit Claude subscription credentials to be routed through third-party tools, so using Claude this way can get the account limited or banned. Other providers' terms differ; check them. See TERMS.md and PRIVACY.md. Provided as is, with no warranty.</small></p></html>\n")
     s
 }

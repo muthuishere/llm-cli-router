@@ -2,3 +2,7 @@
 .blood/
 *.env
 .karya/
+# staged npm package binary (built by node npm/prepare.mjs) and local tarballs
+/npm/vendor/
+/*.tgz
+/release/

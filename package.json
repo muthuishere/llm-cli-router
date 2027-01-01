@@ -1,0 +1,33 @@
+{
+  "name": "llm-cli-router",
+  "version": "0.1.0",
+  "description": "OpenRouter-style gateway in one executable for OpenAI-compatible providers and local AI CLI clients",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/muthuishere/llm-cli-router.git"
+  },
+  "homepage": "https://github.com/muthuishere/llm-cli-router",
+  "bugs": {
+    "url": "https://github.com/muthuishere/llm-cli-router/issues"
+  },
+  "bin": {
+    "llm-cli-router": "npm/bin/llm-cli-router.js"
+  },
+  "files": [
+    "npm/bin/",
+    "npm/vendor/"
+  ],
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "build:npm": "node npm/prepare.mjs",
+    "test:npm": "sh npm/test-package.sh"
+  }
+}
