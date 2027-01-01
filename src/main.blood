@@ -1,5 +1,5 @@
 /// An OpenRouter-style gateway: one address and one key in front of any OpenAI-compatible provider.
-namespace blood_router
+namespace llm_cli_router
 
 priv const PAGE: u32 = 1
 priv const HEALTH: u32 = 2
@@ -425,11 +425,11 @@ priv fn serve(path: str) -> u8
     fails { Stop }
 {
     let config = load_config(path)?
-    let key_name = config.api_key_env.clone() ?? "BLOOD_ROUTER_API_KEY"
+    let key_name = config.api_key_env.clone() ?? "LLM_CLI_ROUTER_API_KEY"
     let .Some(key) = load_key(key_name) else {
         fail Stop { message: "$key_name is not set. It is the key your callers will use." }
     }
-    std.sys.Stdio.eprintln("blood-router: providers")
+    std.sys.Stdio.eprintln("llm-cli-router: providers")
     // Providers come only from the config file, so plain HTTP and private addresses are the owner's choice.
     let client = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
     let providers = provide { http.Client.Reactor(client) } { open_providers(config)? }
@@ -448,7 +448,7 @@ priv fn serve(path: str) -> u8
     }
     defer handle.release()
     let pipe = http.PipeConfig { client, max_in_flight: MAX_STREAMS }
-    std.sys.Stdio.eprintln("blood-router: ready at http://127.0.0.1:${srv.port()}  (open it in a browser to connect)")
+    std.sys.Stdio.eprintln("llm-cli-router: ready at http://127.0.0.1:${srv.port()}  (open it in a browser to connect)")
     let fault: str = provide { http.SseHub.None, WorkerHandler.Forward(gateway) } {
         scope {
             let workers = fork { pool.run() }
@@ -488,11 +488,11 @@ pub fn main() -> u8 needs { std.sys.Host } {
             provide { http.HostLookup.Cached(HOST_TTL_NS) } { serve(path)? }
         } catch {
             Stop { message } => {
-                std.sys.Stdio.eprintln("blood-router: $message")
+                std.sys.Stdio.eprintln("llm-cli-router: $message")
                 2
             },
             std.sys.IoError { kind, .. } => {
-                std.sys.Stdio.eprintln("blood-router: could not start the address cache: $kind")
+                std.sys.Stdio.eprintln("llm-cli-router: could not start the address cache: $kind")
                 2
             },
         }

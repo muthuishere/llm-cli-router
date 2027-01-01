@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """YAML config: exclude lists and the one-day model cache.
 
-Usage: config_yaml.py ./blood-router
+Usage: config_yaml.py ./llm-cli-router
 """
 import http.client, http.server, json, os, socket, subprocess, sys, tempfile, threading, time
 

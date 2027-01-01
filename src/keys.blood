@@ -1,5 +1,5 @@
 /// The only place the gateway reads secrets. Replace `load_key` to plug in another key store.
-namespace blood_router
+namespace llm_cli_router
 
 /// The secret called `name`, or `.None` when it is missing or empty.
 fn load_key(name: str) -> Option<str> needs { std.sys.Env } {

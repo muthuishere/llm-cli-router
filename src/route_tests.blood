@@ -1,4 +1,4 @@
-namespace blood_router
+namespace llm_cli_router
 
 priv fn provider(name: str) -> Provider {
     Provider { name: name.clone(), base: "https://example.test/v1", key: "k", models: [], available: true }

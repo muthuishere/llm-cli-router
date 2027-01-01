@@ -1,4 +1,4 @@
-/blood-router
+/llm-cli-router
 .blood/
 *.env
 .karya/

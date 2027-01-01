@@ -49,7 +49,7 @@ YAML or JSON, same fields. With no argument the gateway reads the user config fi
 ```yaml
 port: 4141
 network: false
-api_key_env: BLOOD_ROUTER_API_KEY
+api_key_env: LLM_CLI_ROUTER_API_KEY
 exclude:
   providers: [devin, openai]          # left out completely
   models: [grok/grok-4.6, kimi-k3]     # provider/model, or a bare name everywhere
@@ -73,8 +73,8 @@ Per-person keys, usage limits, billing, fallback to another provider, a dashboar
 ## Acceptance checks
 Run:
 ```sh
-python3 tests/acceptance.py ./blood-router          # spec, fake provider
-python3 tests/config_yaml.py ./blood-router         # YAML config, excludes, model cache
-python3 tests/decompile_chain.py ./blood-router     # router -> four CLI clients -> fake upstream
+python3 tests/acceptance.py ./llm-cli-router          # spec, fake provider
+python3 tests/config_yaml.py ./llm-cli-router         # YAML config, excludes, model cache
+python3 tests/decompile_chain.py ./llm-cli-router     # router -> four CLI clients -> fake upstream
 ```
 They use fake providers, so they need no real key and cost nothing.

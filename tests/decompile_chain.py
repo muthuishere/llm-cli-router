@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""End-to-end: blood-router -> each direct CLI client (--serve) -> a fake upstream.
+"""End-to-end: llm-cli-router -> each direct CLI client (--serve) -> a fake upstream.
 
 Checks that a provider/model request reaches the client, that the client strips the
 provider prefix and sends the bare model upstream, that the client's own credential is
 used, and that its answer comes back through the router.
 
-Usage: decompile_chain.py ./blood-router [DIR_WITH_claudefinder_devinfinder_opencodefinder_grokfinder]
+Usage: decompile_chain.py ./llm-cli-router [DIR_WITH_claudefinder_devinfinder_opencodefinder_grokfinder]
 """
 import http.client, http.server, json, os, socket, subprocess, sys, tempfile, threading, time
 
@@ -147,7 +147,7 @@ try:
     renv = {"HOME": tmp, "PATH": os.environ["PATH"], "ROUTER_TEST_KEY": CALLER}
     rp = subprocess.Popen([BIN, cfg], env=renv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     procs.append(rp)
-    check("blood-router is up with the four clients", wait_http(router_port, "/healthz"), "see router log")
+    check("llm-cli-router is up with the four clients", wait_http(router_port, "/healthz"), "see router log")
     for name, (_rel, model, key, hdr) in CLIENTS.items():
         before = len(seen)
         st, body = router_call(router_port, name + "/" + model)

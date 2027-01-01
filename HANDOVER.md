@@ -3,7 +3,7 @@
 Last updated: 2027-01-01. Read this first, then [SPEC.md](SPEC.md) and [docs/adr](docs/adr/README.md).
 
 ## Where it stands
-Version 0.1.0 is built and working: one 3.8 MB macOS arm64 executable, `blood-router`. It is not running now. A private GitHub repository `llm-cli-router` holds the source; the binary is not committed.
+Version 0.1.0 is built and working: one 3.8 MB macOS arm64 executable, `llm-cli-router`. It is not running now. A private GitHub repository `llm-cli-router` holds the source; the binary is not committed.
 
 It fronts the four local AI CLI clients (Claude, Devin, OpenCode, Grok) through their own OpenAI-compatible `--serve` endpoints, with no provider API key needed, plus the usual remote providers when their keys are set. Model ids are `provider/model`, OpenRouter style.
 
@@ -22,11 +22,11 @@ It fronts the four local AI CLI clients (Claude, Devin, OpenCode, Grok) through 
 
 ## Start it
 ```sh
-export BLOOD_ROUTER_API_KEY=YOUR_KEY_HERE     # the key your callers use
+export LLM_CLI_ROUTER_API_KEY=YOUR_KEY_HERE     # the key your callers use
 ```
 Start the local clients you want (ports as in the README), then:
 ```sh
-~/muthu/gitworkspace/blood-router/blood-router        # reads ~/.config/llmclirouter/config.yaml
+~/muthu/gitworkspace/llm-cli-router/llm-cli-router        # reads ~/.config/llmclirouter/config.yaml
 ```
 Open http://127.0.0.1:4141.
 

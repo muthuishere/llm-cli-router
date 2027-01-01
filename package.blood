@@ -1,14 +1,15 @@
-/// blood-router: an OpenRouter-style, OpenAI-compatible gateway in one executable.
+/// llm-cli-router: an OpenRouter-style, OpenAI-compatible gateway in one executable.
 Package {
-    name: "blood_router"
+    name: "llm_cli_router"
     version: "0.1.0"
     src: "src"
-    entry: "blood_router.main"
+    entry: "llm_cli_router.main"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "tls.awslc", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] }
         Dep { name: "yaml", source: .Blood }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
     grants: [
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }

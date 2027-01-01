@@ -5,7 +5,7 @@
 
 ## Context
 The direct clients for Claude, Devin, OpenCode and Grok were written as Node scripts
-(`decompile/*finder/*.mjs`). At first blood-router treated them as external local
+(`decompile/*finder/*.mjs`). At first llm-cli-router treated them as external local
 providers, started by hand with `node ... --serve <port>`. The owner wants one
 executable and one repo: no JS files, no Node processes, no local ports. The `.mjs`
 files are reference only.
@@ -27,7 +27,7 @@ files are reference only.
   `available:false` on `/v1/providers`, never a startup failure.
 
 ## Consequences
-- One `blood-router` binary; `config.yaml` lists only provider names
+- One `llm-cli-router` binary; `config.yaml` lists only provider names
   (`kind: opencode`, `grok`, ...), excludes and port.
 - Translation must keep tools, streaming and tool results working; each native
   provider needs its own protocol test with a fake upstream (no Node in the tests).

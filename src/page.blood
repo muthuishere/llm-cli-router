@@ -1,11 +1,11 @@
 /// The page at `/` that shows people how to connect.
-namespace blood_router
+namespace llm_cli_router
 
 fn page() -> str {
     let s = ""
-    s.push("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>blood-router</title>\n")
+    s.push("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>llm-cli-router</title>\n")
     s.push("<style>body{margin:0 auto;max-width:760px;padding:40px 20px;font:16px/1.55 system-ui,sans-serif;color:#1b1f23;background:#fff}h1{margin:0}h2{margin:32px 0 8px;font-size:18px}pre{overflow:auto;padding:16px;border-radius:8px;background:#f3f5f4;font:13px/1.5 ui-monospace,monospace}input{font:14px ui-monospace,monospace;padding:8px;width:min(100%,340px);box-sizing:border-box}button{font:14px system-ui;padding:8px 14px}table{border-spacing:0 6px}td:first-child{padding-right:20px;color:#08713a}#list{max-height:280px;overflow:auto;font:13px/1.7 ui-monospace,monospace}@media(prefers-color-scheme:dark){body{background:#111513;color:#e6eae7}pre{background:#1c221f}td:first-child{color:#5fd394}}</style>\n")
-    s.push("<h1>blood-router</h1><p>One address and one key for every model. It speaks the OpenAI API, so any OpenAI client works: change the base URL, the key and the model name.</p>\n")
+    s.push("<h1>llm-cli-router</h1><p>One address and one key for every model. It speaks the OpenAI API, so any OpenAI client works: change the base URL, the key and the model name.</p>\n")
     s.push("<table><tr><td>Base URL<td><code>BASE/v1</code><tr><td>API key<td>Ask the owner of this gateway<tr><td>Model name<td><code>provider/model</code></table>\n")
     s.push("<h2>Models</h2><p><input id=\"key\" type=\"password\" placeholder=\"API key\" aria-label=\"API key\"> <button id=\"go\">List models</button></p><div id=\"list\"></div>\n")
     s.push("<h2>curl</h2><pre>curl BASE/v1/chat/completions \\\n")

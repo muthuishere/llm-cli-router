@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Checks a built blood-router against SPEC.md using a fake provider. Usage: acceptance.py ./blood-router"""
+"""Checks a built llm-cli-router against SPEC.md using a fake provider. Usage: acceptance.py ./llm-cli-router"""
 import http.client, http.server, json, os, subprocess, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
 BIN = os.path.abspath(sys.argv[1]); CALLER, UPKEY = "caller-test-key", "provider-test-key"
@@ -30,7 +30,7 @@ def free():
 PORT = free(); tmp = tempfile.mkdtemp(); cfg = os.path.join(tmp, "router.json"); up = "http://127.0.0.1:%d/v1" % fake.server_port
 base = {"port": PORT, "providers": [{"name": "fake", "base_url": up + "/", "api_key_env": "FAKE_KEY"}, {"name": "openrouter", "base_url": up, "models": ["x/y"]}, {"name": "nokey", "base_url": up, "api_key_env": "MISSING_KEY"}, {"name": "down", "base_url": "http://127.0.0.1:%d/v1" % free(), "models": ["m"]}, {"name": "local", "base_url": up, "models": ["grok-4.7", "only-local"]}, {"name": "second", "base_url": up, "models": ["grok-4.7"]}]}
 def config(d): open(cfg, "w").write(json.dumps(d))
-config(base); ENV = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "BLOOD_ROUTER_API_KEY": CALLER, "FAKE_KEY": UPKEY}
+config(base); ENV = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "LLM_CLI_ROUTER_API_KEY": CALLER, "FAKE_KEY": UPKEY}
 def start_fails(env, d=None):
     if d is not None: config(d)
     r = subprocess.run([BIN, cfg], env=env, capture_output=True, text=True, timeout=20); config(base); return r.returncode, r.stderr
@@ -38,7 +38,7 @@ def call(method, path, body=None, key=CALLER, headers=None):
     c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=30); h = dict(headers or {})
     if key: h["Authorization"] = "Bearer " + key
     c.request(method, path, body, h); r = c.getresponse(); return r.status, dict(r.getheaders()), r.read()
-rc, err = start_fails({k: v for k, v in ENV.items() if k != "BLOOD_ROUTER_API_KEY"}); check("R6 refuses to start without a caller key", rc == 2 and "BLOOD_ROUTER_API_KEY" in err, err)
+rc, err = start_fails({k: v for k, v in ENV.items() if k != "LLM_CLI_ROUTER_API_KEY"}); check("R6 refuses to start without a caller key", rc == 2 and "LLM_CLI_ROUTER_API_KEY" in err, err)
 rc, err = start_fails(ENV, {"port": PORT, "providers": [base["providers"][2]]}); check("R6 refuses to start without a provider", rc == 2, err)
 logs = open(os.path.join(tmp, "log"), "w+"); proc = subprocess.Popen([BIN, cfg], env=ENV, stdout=logs, stderr=logs)
 try:

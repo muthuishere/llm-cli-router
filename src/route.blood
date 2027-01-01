@@ -1,5 +1,5 @@
 /// Which provider a model name belongs to, and the one edit made to a request body.
-namespace blood_router
+namespace llm_cli_router
 
 /// One upstream that speaks the OpenAI API under `base`.
 struct Provider {

@@ -4,7 +4,7 @@
 # to leave it out everywhere). Comments and empty lists are fine.
 port: 4141
 network: false
-api_key_env: BLOOD_ROUTER_API_KEY
+api_key_env: LLM_CLI_ROUTER_API_KEY
 
 exclude:
   providers: []        # e.g. [devin, openai]

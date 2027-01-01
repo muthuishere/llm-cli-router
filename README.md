@@ -1,11 +1,11 @@
-# llm-cli-router (`blood-router`)
+# llm-cli-router
 
 An OpenRouter-style gateway in one executable, written in Blood. One address and one key in front of any OpenAI-compatible provider and the local AI CLI clients (Claude, Devin, OpenCode, Grok). What it must do is in [SPEC.md](SPEC.md); what it is, what it is not and why are in [docs/adr](docs/adr/README.md). Current status is in [HANDOVER.md](HANDOVER.md).
 
 ## Run
 ```sh
-export BLOOD_ROUTER_API_KEY=YOUR_KEY_HERE          # the key your callers use
-./blood-router                                     # reads ~/.config/llmclirouter/config.yaml
+export LLM_CLI_ROUTER_API_KEY=YOUR_KEY_HERE          # the key your callers use
+./llm-cli-router                                     # reads ~/.config/llmclirouter/config.yaml
 ```
 Open http://127.0.0.1:4141 to see how to connect. Remote providers without a key are skipped; the local CLI providers need no key.
 
@@ -47,11 +47,11 @@ Replace the body of `load_key` in `src/keys.blood`. Nothing else reads a secret.
 
 ## Build and test
 ```sh
-blood build -o blood-router
+blood build -o llm-cli-router
 blood test
-python3 tests/acceptance.py ./blood-router
-python3 tests/config_yaml.py ./blood-router
-python3 tests/decompile_chain.py ./blood-router
+python3 tests/acceptance.py ./llm-cli-router
+python3 tests/config_yaml.py ./llm-cli-router
+python3 tests/decompile_chain.py ./llm-cli-router
 ```
 
 ## Limits
