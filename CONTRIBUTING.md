@@ -29,10 +29,11 @@ python3 tests/decompile_chain.py ./llm-cli-router     # router -> four Node CLI 
 
 ## CI, release and npm
 
-- `.github/workflows/ci.yml` runs on push and pull request on `macos-15` (GitHub's arm64 runner): installs Blood 0.0.30, runs `blood pkg fetch`, `blood check`, `blood test`, builds, runs `tests/acceptance.py` and `tests/config_yaml.py`, runs `tests/decompile_chain.py` only when the external clients repo is present (otherwise prints `SKIP`), and runs the npm package smoke test.
+- `.github/workflows/ci.yml` runs on push and pull request on `macos-15` (GitHub's arm64 runner): installs Blood 0.0.30, runs `blood pkg fetch`, `blood check`, `blood lint`, `blood test`, builds, and runs the npm package smoke test. All tests are Blood tests in `src/*_tests.blood`; there is no Python harness and no Node provider runtime.
 - `.github/workflows/release.yml` runs for `vX.Y.Z` tags (or `workflow_dispatch` with a `tag` input). It checks the tag equals the `package.blood` version, tests and builds, creates or updates the GitHub release with `llm-cli-router-darwin-arm64` and `SHA256SUMS.txt`, then publishes `llm-cli-router` to npm with Trusted Publishing (OIDC; GitHub environment `npm`; no npm token stored).
 - The npm package ships the macOS arm64 binary inside the tarball (`package.json` sets `os: darwin`, `cpu: arm64`); `npm/bin/llm-cli-router.js` launches it. Nothing is downloaded on install.
-- First publish is manual, because npm only accepts a Trusted Publisher for a package that already exists: build, run `node npm/prepare.mjs`, publish an older version by hand (for example `0.0.1`), then add the Trusted Publisher on npmjs.com (owner `muthuishere`, repo `llm-cli-router`, workflow filename `release.yml`, environment `npm`, allow publish). Push `v0.1.0` within the publisher's validity window to let CI publish it.
+- First publish is manual, because npm only accepts a Trusted Publisher for a package that already exists: let the release workflow create the GitHub release, or build locally and run `node npm/prepare.mjs`, then publish once by hand with `npm publish --access public` (this npm account requires a browser OTP for local publishes). Then add the Trusted Publisher on npmjs.com (owner `muthuishere`, repo `llm-cli-router`, workflow filename `release.yml`, environment `npm`, allow publish) so later tags publish through OIDC with no token or OTP.
+- Run `blood check`, `blood lint` and `blood test` before pushing. `v0.1.0` is tagged and its GitHub release has the darwin-arm64 binary and `SHA256SUMS.txt`; the npm publish step still needs the first manual publish above.
 - No `LICENSE` file exists yet; add one before a public npm release. A private GitHub repo can still publish via OIDC, but npm provenance attestation requires the repo to be public.
 
 ## Adding a provider, route, or config change
@@ -55,8 +56,8 @@ python3 tests/decompile_chain.py ./llm-cli-router     # router -> four Node CLI 
 
 ## Secrets and repository hygiene
 
-- Never commit keys, tokens, session files, or `.env` files (`*.env` is gitignored). Tests use made-up keys such as `caller-test-key`.
-- `config.yaml` stores environment variable **names** (`api_key_env`), never secret values. Key literals belonging to a real account do not belong in issues, docs, tests or logs.
+- Never commit keys, tokens, session files, or `.env` files (`*.env` is gitignored). Tests use fake credentials and stub upstreams only.
+- `config.yaml` never stores secrets or even a key variable name; local CLI login stores are read by `src/keys.blood`. Real credential values do not belong in issues, docs, tests or logs.
 - The built `llm-cli-router` binary is gitignored; do not commit it.
 - Do not put secrets in commit messages or PR descriptions.
 

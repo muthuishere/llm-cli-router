@@ -18,6 +18,11 @@ It fronts the four local AI CLI providers (Claude, Devin, OpenCode, Grok) native
 - Automatic token refresh: credentials are read from the local CLI stores and refresh tokens are kept, but the router does not refresh an expired token yet.
 - `"network": true`, Linux, running for days.
 
+## Deploy state (2027-01-02)
+- Tag `v0.1.0` is pushed; the GitHub release `v0.1.0` exists with `llm-cli-router-darwin-arm64` and `SHA256SUMS.txt`.
+- CI (`.github/workflows/ci.yml` and the release workflow check/test/build stage) passed with Blood tests and the npm package smoke test. The workflows no longer call the removed Python tests.
+- npm publish is the only remaining deploy step: it failed with E404 because npm only allows a Trusted Publisher for an existing package. Publish `0.1.0` once by hand with `npm publish --access public` (browser OTP required on this account), then add the Trusted Publisher on npmjs.com (`muthuishere`, `llm-cli-router`, workflow `release.yml`, environment `npm`) for later tags.
+
 ## Start it
 ```sh
 ~/muthu/gitworkspace/blood-router/llm-cli-router    # reads ~/.config/llmclirouter/config.yaml
