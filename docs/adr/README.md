@@ -9,5 +9,6 @@
 | [0005](0005-keys-and-access.md) | One shared key, and key loading in one place |
 | [0006](0006-catalog-and-providers.md) | Providers and models in the catalog |
 | [0007](0007-config-excludes-and-model-cache.md) | One config file, excludes, and a day-long model cache |
+| [0008](0008-native-cli-providers.md) | The CLI clients live inside the router, written in Blood |
 
 To change a decision, add a new ADR and mark the old one as replaced.
