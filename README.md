@@ -107,7 +107,7 @@ To make the free model the default for Karya, set:
 model: llm-cli-router/devin/swe-2-flash-medium
 ```
 
-`karya connect` writes `noKey: true`; Karya's `providers test` command currently rejects `noKey` local providers, but `karya -p "..."` uses the provider correctly (verified).
+`karya connect` writes `noKey: true` and no `models` map, so Karya discovers all 53 router models live. Karya's `providers test` command currently rejects `noKey` local providers (tracked in https://github.com/muthuishere/karya/issues/19), but `karya -p "..."` and `KARYA_MODEL=llm-cli-router/<provider>/<model>` work correctly (verified).
 
 ## Deploy
 
