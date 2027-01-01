@@ -94,12 +94,10 @@ curl -s http://127.0.0.1:4141/v1/providers
 Register the running router as a Karya provider (no key; Karya writes `~/.config/karya/providers.yaml`):
 
 ```sh
-karya connect llm-cli-router -no-key -url http://127.0.0.1:4141/v1 \
-  -model opencode/deepseek-v4.1-flash \
-  -model devin/swe-2-flash-medium \
-  -model claude/claude-haiku-5-5 \
-  -model grok/grok-4.7
+karya connect llm-cli-router -no-key -url http://127.0.0.1:4141/v1
 ```
+
+Do not pass `-model`: Karya then discovers **all** models from the router's `GET /v1/models` dynamically, the same way it does for OpenRouter, and caches them for 7 days in `~/.karya/cache/models/llm-cli-router.json`. With the current config that is 53 models; refresh with `/models llm-cli-router refresh` or by deleting that cache file.
 
 To make the free model the default for Karya, set:
 
@@ -107,7 +105,7 @@ To make the free model the default for Karya, set:
 model: llm-cli-router/devin/swe-2-flash-medium
 ```
 
-`karya connect` writes `noKey: true` and no `models` map, so Karya discovers all 53 router models live. Karya's `providers test` command currently rejects `noKey` local providers (tracked in https://github.com/muthuishere/karya/issues/19), but `karya -p "..."` and `KARYA_MODEL=llm-cli-router/<provider>/<model>` work correctly (verified).
+`karya connect` writes `noKey: true` and no `models` map, so Karya discovers all 53 router models dynamically. Karya's `providers test` command currently rejects `noKey` local providers (tracked in https://github.com/muthuishere/karya/issues/19), but `karya -p "..."` and `KARYA_MODEL=llm-cli-router/<provider>/<model>` work correctly (verified).
 
 ## Deploy
 
