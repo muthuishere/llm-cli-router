@@ -1327,7 +1327,21 @@ fn devin_parse_bytes(body: [u8]) -> NResult {
             let trailer = std.text.from_utf8(payload.clone()) catch { Malformed { .. } => "" }
             if nparse(trailer) is .Some(tv) {
                 if np(tv, "error") is .Some(ev) {
-                    let msg = if std.json.Value.as_str(ev) is .Some(s) { s.clone() } else { nstr_def(ev, "message", "devin error") }
+                    let msg = if std.json.Value.as_str(ev) is .Some(s) {
+                        s.clone()
+                    } else {
+                        let code = nstr(ev, "code")
+                        let raw_msg = nstr(ev, "message")
+                        if !code.is_empty() && !raw_msg.is_empty() && !std.text.ascii_lower_str(raw_msg.clone()).contains(std.text.ascii_lower_str(code.clone())) {
+                            "${code}: ${raw_msg}"
+                        } else if !raw_msg.is_empty() {
+                            raw_msg
+                        } else if !code.is_empty() {
+                            code
+                        } else {
+                            "devin error"
+                        }
+                    }
                     return NResult { err: msg }
                 }
             }
@@ -1407,12 +1421,54 @@ priv fn add_common_headers(move req: http.ClientRequest, headers: Vec<str>) -> h
     out
 }
 
-fn native_complete(provider: Provider, model: str, path: str, body_bytes: [u8]) -> http.Response
+struct NativeAttempt {
+    response: http.Response,
+    expiry_error: bool,
+}
+
+/// True when an upstream failure indicates an expired, revoked or invalid auth credential.
+fn is_expiry_error(status: u16, detail: str) -> bool {
+    if status == 401 { return true }
+    let lower = std.text.ascii_lower_str(detail)
+    if lower.contains("expired") || lower.contains("revoked") || lower.contains("invalid_token") || lower.contains("invalid token") || lower.contains("authentication_error") || lower.contains("unauthenticated") || lower.contains("unauthorized") || lower.contains("invalid_grant") {
+        return true
+    }
+    if status == 403 && (lower.contains("token") || lower.contains("auth") || lower.contains("credential") || lower.contains("api key") || lower.contains("api_key")) {
+        return true
+    }
+    false
+}
+
+fn apply_cred(provider: Provider, cred: Cred) -> Provider {
+    let out = provider.clone()
+    out.key = cred.key.clone()
+    out.auth = cred.auth.clone()
+    out.refresh = cred.refresh.clone()
+    out.expires_at = cred.expires_at
+    out.client_id = cred.client_id.clone()
+    out.issuer = cred.issuer.clone()
+    if !cred.refresh_key.is_empty() { out.refresh_key = cred.refresh_key.clone() }
+    out.auth_file = cred.auth_file.clone()
+    out.outer_key = cred.outer_key.clone()
+    out.source = cred.source.clone()
+    out.db_path = cred.db_path.clone()
+    out.cred_id = cred.cred_id.clone()
+    if provider.kind != "opencode" && !cred.server.is_empty() { out.server = cred.server.clone() }
+    if out.base.is_empty() && !cred.base.is_empty() { out.base = cred.base.clone() }
+    out.scope = cred.scope.clone()
+    out
+}
+
+fn cred_changed(provider: Provider, cred: Cred) -> bool {
+    !cred.key.is_empty() && (cred.key != provider.key || cred.auth != provider.auth)
+}
+
+fn native_attempt(provider: Provider, model: str, path: str, body_bytes: [u8]) -> NativeAttempt
     needs { http.Client }
 {
     let text_in = std.text.from_utf8(body_bytes.to_vec()) catch { Malformed { .. } => "" }
     let .Some(body) = nparse(text_in) else {
-        return refuse(400, "invalid_json", "The request body is not a valid JSON object.")
+        return NativeAttempt { response: refuse(400, "invalid_json", "The request body is not a valid JSON object."), expiry_error: false }
     }
     let stream = nbool(body, "stream")
     let include_usage = false
@@ -1421,6 +1477,8 @@ fn native_complete(provider: Provider, model: str, path: str, body_bytes: [u8]) 
     let display = "${provider.name}/${model}"
     let created: u64 = 0
     let result = NResult { err: "unsupported provider" }
+    let upstream_status: u16 = 0
+    let upstream_detail = ""
     if provider.kind == "claude" {
         let payload = claude_body_from_openai(body, clean.clone(), provider.auth == "oauth")
         let url = if provider.base.ends_with("/v1") { "${provider.base}/messages" } else { "${provider.base}/v1/messages" }
@@ -1439,8 +1497,13 @@ fn native_complete(provider: Provider, model: str, path: str, body_bytes: [u8]) 
         }
         req = add_common_headers(req, hs)
         let out = http_do(req, 64_000_000)
-        if out.status != 200 { result = NResult { err: upstream_err(out) } }
-        else { result = claude_parse_message(out.text) }
+        if out.status != 200 {
+            upstream_status = out.status
+            upstream_detail = out.text.clone()
+            result = NResult { err: upstream_err(out) }
+        } else {
+            result = claude_parse_message(out.text)
+        }
     } else if provider.kind == "opencode" {
         let proto = opencode_protocol(clean.clone())
         let google_base = if provider.server.is_empty() { "https://opencode.ai/inference/go/google/v1beta" } else { provider.server.clone() }
@@ -1472,8 +1535,11 @@ fn native_complete(provider: Provider, model: str, path: str, body_bytes: [u8]) 
         }
         req = add_common_headers(req, hs)
         let out = http_do(req, 64_000_000)
-        if out.status != 200 { result = NResult { err: upstream_err(out) } }
-        else if proto == "responses" { result = parse_responses_text(out.text) }
+        if out.status != 200 {
+            upstream_status = out.status
+            upstream_detail = out.text.clone()
+            result = NResult { err: upstream_err(out) }
+        } else if proto == "responses" { result = parse_responses_text(out.text) }
         else if proto == "messages" { result = claude_parse_message(out.text) }
         else if proto == "google" { result = parse_google_text(out.text) }
         else { result = parse_openai_chat(out.text) }
@@ -1488,8 +1554,13 @@ fn native_complete(provider: Provider, model: str, path: str, body_bytes: [u8]) 
         }
         req = add_common_headers(req, hs)
         let out = http_do(req, 64_000_000)
-        if out.status != 200 { result = NResult { err: upstream_err(out) } }
-        else { result = parse_responses_text(out.text) }
+        if out.status != 200 {
+            upstream_status = out.status
+            upstream_detail = out.text.clone()
+            result = NResult { err: upstream_err(out) }
+        } else {
+            result = parse_responses_text(out.text)
+        }
     } else if provider.kind == "devin" {
         let payload = devin_build_body(body, clean.clone(), provider.key.clone())
         let env = devin_envelope(payload)
@@ -1501,27 +1572,395 @@ fn native_complete(provider: Provider, model: str, path: str, body_bytes: [u8]) 
         let hs: Vec<str> = ["content-type", "application/connect+proto", "connect-protocol-version", "1", "accept-encoding", "identity"]
         req = add_common_headers(req, hs)
         let r = try { http.Client.execute(req.with_max_response_bytes(64_000_000))? } catch {
-            e => return refuse(502, "upstream_error", e.describe())
+            e => return NativeAttempt { response: refuse(502, "upstream_error", e.describe()), expiry_error: false }
         }
         if r.status != 200 {
             let t = std.text.from_utf8(r.body) catch { Malformed { .. } => "" }
-            let head = if t.len() > 300 { t[0..300].clone() } else { t }
-            return refuse(502, "upstream_error", "HTTP ${r.status}: ${head}")
+            let head = if t.len() > 300 { t[0..300].clone() } else { t.clone() }
+            return NativeAttempt {
+                response: refuse(502, "upstream_error", "HTTP ${r.status}: ${head}"),
+                expiry_error: is_expiry_error(r.status, t),
+            }
         }
         let enc = r.header("connect-content-encoding") ?? ""
         if enc == "gzip" {
             // Decompress each envelope payload with the std gzip decoder.
         }
         result = devin_parse_bytes(r.body)
+        if !result.err.is_empty() {
+            upstream_status = 200
+            upstream_detail = result.err.clone()
+        }
     }
     if !result.err.is_empty() {
-        return refuse(502, "upstream_error", result.err)
+        let detail = if upstream_detail.is_empty() { result.err.clone() } else { upstream_detail }
+        return NativeAttempt {
+            response: refuse(502, "upstream_error", result.err),
+            expiry_error: is_expiry_error(upstream_status, detail),
+        }
     }
-    if stream {
+    let resp = if stream {
         http.Response.text(200, openai_chat_sse(result, display, created, include_usage)).with_content_type("text/event-stream")
     } else {
         http.Response.text(200, openai_chat_reply(result, display, created)).with_content_type("application/json")
     }
+    NativeAttempt { response: resp, expiry_error: false }
+}
+
+fn native_complete(provider: Provider, model: str, path: str, body_bytes: [u8]) -> http.Response
+    needs { http.Client }
+{
+    native_attempt(provider, model, path, body_bytes).response
+}
+
+priv const REFRESH_LEAD_MS: i64 = 300_000
+priv const CLAUDE_OAUTH_TOKEN_URL: str = "https://platform.claude.com/v1/oauth/token"
+priv const CLAUDE_OAUTH_CLIENT_ID: str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+priv const CLAUDE_OAUTH_SCOPE: str = "user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload"
+priv const GROK_OAUTH_CLIENT_ID: str = "b1a00492-073a-47ea-816f-4c329264a828"
+priv const OPENCODE_OAUTH_CLIENT_ID: str = "opencode-cli"
+
+fn needs_proactive_refresh(auth: str, refresh: str, expires_at: i64, now_ms: i64) -> bool {
+    auth == "oauth" && !refresh.is_empty() && expires_at > 0 && now_ms + REFRESH_LEAD_MS >= expires_at
+}
+
+priv fn json_patch_object(v: std.json.Value, patch_keys: Vec<str>, patch_raws: Vec<str>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let written: Vec<bool> = Vec.filled(patch_keys.len(), false)
+    match v {
+        std.json.Value.Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = keys[i].clone()
+                let replaced = false
+                for pi in 0..patch_keys.len() {
+                    if patch_keys[pi] == k {
+                        w.field_raw(k.clone(), patch_raws[pi].clone()) catch { _ => {} }
+                        written[pi] = true
+                        replaced = true
+                    }
+                }
+                if !replaced {
+                    w.field_raw(k, std.json.Value.encode(values[i])) catch { _ => {} }
+                }
+            }
+        },
+        _ => {}
+    }
+    for pi in 0..patch_keys.len() {
+        if !written[pi] {
+            w.field_raw(patch_keys[pi].clone(), patch_raws[pi].clone()) catch { _ => {} }
+        }
+    }
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+priv fn cred_from_provider(p: Provider, access: str, refresh: str, expires_at: i64) -> Cred {
+    Cred {
+        auth: p.auth.clone(),
+        key: access.clone(),
+        refresh: refresh.clone(),
+        expires_at,
+        client_id: p.client_id.clone(),
+        issuer: p.issuer.clone(),
+        refresh_key: p.refresh_key.clone(),
+        auth_file: p.auth_file.clone(),
+        outer_key: p.outer_key.clone(),
+        source: p.source.clone(),
+        db_path: p.db_path.clone(),
+        cred_id: p.cred_id.clone(),
+        server: p.server.clone(),
+        base: p.base.clone(),
+        scope: p.scope.clone(),
+    }
+}
+
+priv fn refresh_claude_oauth(provider: Provider, now_ms: i64) -> Option<Cred> needs { http.Client, std.sys.Env } {
+    if provider.refresh.is_empty() { return .None }
+    let url = env_opt("CLAUDE_OAUTH_TOKEN_URL") ?? CLAUDE_OAUTH_TOKEN_URL.clone()
+    let cid = if provider.client_id.is_empty() { CLAUDE_OAUTH_CLIENT_ID.clone() } else { provider.client_id.clone() }
+    let scope = if provider.scope.is_empty() { CLAUDE_OAUTH_SCOPE.clone() } else { provider.scope.clone() }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("client_id", cid)
+    w.field_str("grant_type", "refresh_token")
+    w.field_str("refresh_token", provider.refresh.clone())
+    w.field_str("scope", scope)
+    w.end_object()
+    let payload = std.json.Writer.finish(move w)
+    let req = http.ClientRequest.post(url).with_bytes_body(std.bytes.of_str(payload))
+    let hs: Vec<str> = [
+        "Content-Type", "application/json",
+        "Accept", "application/json, text/plain, */*",
+        "User-Agent", "axios/1.15.2",
+    ]
+    let out = http_do(add_common_headers(req, hs), 4_000_000)
+    if out.status != 200 { return .None }
+    let .Some(v) = nparse(out.text) else { return .None }
+    let access = nstr(v, "access_token")
+    if access.is_empty() { return .None }
+    let next_refresh = nstr_def(v, "refresh_token", provider.refresh.clone())
+    let expires_in = nu64_def(v, "expires_in", 3600).to_i64()
+    let expires_at = now_ms + expires_in * 1000i64
+    .Some(cred_from_provider(provider, access, next_refresh, expires_at))
+}
+
+priv fn grok_token_endpoint(issuer: str) -> str needs { http.Client } {
+    let base = if issuer.is_empty() { "https://auth.x.ai" } else { issuer.clone() }
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    let disc_url = "${base}/.well-known/openid-configuration"
+    let req = http.ClientRequest.get(disc_url)
+    let out = http_do(add_common_headers(req, ["Accept", "application/json"]), 1_000_000)
+    if out.status == 200 {
+        if nparse(out.text) is .Some(v) {
+            let ep = nstr(v, "token_endpoint")
+            if !ep.is_empty() { return ep }
+        }
+    }
+    "${base}/oauth2/token"
+}
+
+priv fn refresh_grok_oauth(provider: Provider, now_ms: i64) -> Option<Cred> needs { http.Client } {
+    if provider.refresh.is_empty() { return .None }
+    let ep = grok_token_endpoint(provider.issuer.clone())
+    let cid = if provider.client_id.is_empty() { GROK_OAUTH_CLIENT_ID.clone() } else { provider.client_id.clone() }
+    let params = std.url.QueryParams.new()
+    params.append("grant_type", "refresh_token")
+    params.append("client_id", cid)
+    params.append("refresh_token", provider.refresh.clone())
+    let body = params.to_str()
+    let req = http.ClientRequest.post(ep).with_bytes_body(std.bytes.of_str(body))
+    let hs: Vec<str> = [
+        "Content-Type", "application/x-www-form-urlencoded",
+        "Accept", "application/json",
+    ]
+    let out = http_do(add_common_headers(req, hs), 4_000_000)
+    if out.status != 200 { return .None }
+    let .Some(v) = nparse(out.text) else { return .None }
+    let access = nstr(v, "access_token")
+    if access.is_empty() { return .None }
+    let next_refresh = nstr_def(v, "refresh_token", provider.refresh.clone())
+    let expires_in = nu64_def(v, "expires_in", 3600).to_i64()
+    let expires_at = now_ms + expires_in * 1000i64
+    .Some(cred_from_provider(provider, access, next_refresh, expires_at))
+}
+
+priv fn refresh_opencode_oauth(provider: Provider, now_ms: i64) -> Option<Cred> needs { http.Client } {
+    if provider.refresh.is_empty() { return .None }
+    let server = if provider.issuer.is_empty() { "https://opencode.ai/console" } else { provider.issuer.clone() }
+    if server.starts_with("https://console.opencode.ai") {
+        server = "https://opencode.ai/console${server[27..server.len()].clone()}"
+    }
+    while server.ends_with("/") { server = server[0..server.len() - 1].clone() }
+    let url = "${server}/auth/device/token"
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("grant_type", "refresh_token")
+    w.field_str("refresh_token", provider.refresh.clone())
+    w.field_str("client_id", OPENCODE_OAUTH_CLIENT_ID.clone())
+    w.end_object()
+    let payload = std.json.Writer.finish(move w)
+    let req = http.ClientRequest.post(url).with_bytes_body(std.bytes.of_str(payload))
+    let hs: Vec<str> = [
+        "Content-Type", "application/json",
+        "Accept", "application/json",
+    ]
+    let out = http_do(add_common_headers(req, hs), 4_000_000)
+    if out.status != 200 { return .None }
+    let .Some(v) = nparse(out.text) else { return .None }
+    let access = nstr(v, "access_token")
+    if access.is_empty() { return .None }
+    let next_refresh = nstr_def(v, "refresh_token", provider.refresh.clone())
+    let expires_in = nu64_def(v, "expires_in", 3600).to_i64()
+    let expires_at = now_ms + expires_in * 1000i64
+    .Some(cred_from_provider(provider, access, next_refresh, expires_at))
+}
+
+fn refresh_provider_oauth(provider: Provider, now_ms: i64) -> Option<Cred> needs { http.Client, std.sys.Env } {
+    if provider.auth != "oauth" || provider.refresh.is_empty() { return .None }
+    if provider.kind == "claude" { return refresh_claude_oauth(provider, now_ms) }
+    if provider.kind == "grok" { return refresh_grok_oauth(provider, now_ms) }
+    if provider.kind == "opencode" { return refresh_opencode_oauth(provider, now_ms) }
+    .None
+}
+
+priv fn patch_claude_root_json(raw: str, cred: Cred) -> Option<str> {
+    let .Some(root) = nparse(raw) else { return .None }
+    let .Some(oa) = np(root, "claudeAiOauth") else { return .None }
+    let new_oa = json_patch_object(
+        oa,
+        ["accessToken", "refreshToken", "expiresAt"],
+        [jq(cred.key.clone()), jq(cred.refresh.clone()), "${cred.expires_at}"],
+    )
+    .Some(json_patch_object(root, ["claudeAiOauth"], [new_oa]))
+}
+
+priv fn persist_claude_cred(provider: Provider, cred: Cred) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if provider.source == "file" && !provider.auth_file.is_empty() {
+        let .Some(text) = read_text_opt(provider.auth_file.clone()) else { return }
+        let .Some(updated) = patch_claude_root_json(text, cred) else { return }
+        std.sys.write_text(provider.auth_file.clone(), updated) catch { _ => {} }
+        return
+    }
+    if provider.source == "keychain" && !provider.cred_id.is_empty() {
+        let user = env_opt("USER") ?? ""
+        let read_cmd = std.sys.command("security")
+        std.sys.arg(mut read_cmd, "find-generic-password")
+        std.sys.arg(mut read_cmd, "-a")
+        std.sys.arg(mut read_cmd, user.clone())
+        std.sys.arg(mut read_cmd, "-w")
+        std.sys.arg(mut read_cmd, "-s")
+        std.sys.arg(mut read_cmd, provider.cred_id.clone())
+        std.sys.timeout(mut read_cmd, 5_000_000_000u64)
+        let out = std.sys.Process.run(read_cmd) catch { _ => return }
+        let .Some(updated) = patch_claude_root_json(out.stdout.trim().clone(), cred) else { return }
+        let write_cmd = std.sys.command("security")
+        std.sys.arg(mut write_cmd, "add-generic-password")
+        std.sys.arg(mut write_cmd, "-U")
+        std.sys.arg(mut write_cmd, "-a")
+        std.sys.arg(mut write_cmd, user)
+        std.sys.arg(mut write_cmd, "-s")
+        std.sys.arg(mut write_cmd, provider.cred_id.clone())
+        std.sys.arg(mut write_cmd, "-w")
+        std.sys.arg(mut write_cmd, updated)
+        std.sys.timeout(mut write_cmd, 5_000_000_000u64)
+        let _ = std.sys.Process.run(write_cmd) catch { _ => return }
+    }
+}
+
+priv fn persist_grok_cred(provider: Provider, cred: Cred) needs { std.sys.Fs } {
+    if provider.auth_file.is_empty() { return }
+    let .Some(text) = read_text_opt(provider.auth_file.clone()) else { return }
+    let .Some(root) = nparse(text) else { return }
+    let rkey = if provider.refresh_key.is_empty() { "refresh_token" } else { provider.refresh_key.clone() }
+    let exp_str = std.time.format_rfc3339(std.time.Timestamp { ns: cred.expires_at * 1_000_000i64 })
+    let pkeys: Vec<str> = ["key", rkey, "expires_at"]
+    let praws: Vec<str> = [jq(cred.key.clone()), jq(cred.refresh.clone()), jq(exp_str)]
+    let updated = ""
+    if provider.outer_key.is_empty() {
+        updated = json_patch_object(root, pkeys, praws)
+    } else if np(root, provider.outer_key.clone()) is .Some(entry) {
+        let new_entry = json_patch_object(entry, pkeys, praws)
+        updated = json_patch_object(root, [provider.outer_key.clone()], [new_entry])
+    } else {
+        return
+    }
+    std.sys.write_text(provider.auth_file.clone(), updated) catch { _ => {} }
+}
+
+priv fn persist_opencode_cred(provider: Provider, cred: Cred, now_ms: i64) needs { std.sys.Fs } {
+    if provider.source != "sqlite" || provider.db_path.is_empty() || provider.cred_id.is_empty() { return }
+    let db = bsqlite.Database.open_rw(provider.db_path.clone()) catch { _ => return }
+    defer db.close()
+    let rows = db.query_params(
+        "select value from credential where id = ?",
+        [bsqlite.OwnedVal.text(provider.cred_id.clone())],
+    ) catch { _ => return }
+    if rows.len() == 0 { return }
+    let raw = ""
+    if rows.cell(0, 0) is .Some(c) { raw = c.as_str() ?? "" }
+    if raw.is_empty() { return }
+    let .Some(v) = nparse(raw) else { return }
+    let updated = json_patch_object(
+        v,
+        ["access", "refresh", "expires"],
+        [jq(cred.key.clone()), jq(cred.refresh.clone()), "${cred.expires_at}"],
+    )
+    let _ = db.exec_params(
+        "update credential set value = ?, time_updated = ? where id = ?",
+        [
+            bsqlite.OwnedVal.text(updated),
+            bsqlite.OwnedVal.Int(now_ms),
+            bsqlite.OwnedVal.text(provider.cred_id.clone()),
+        ],
+    ) catch { _ => return }
+}
+
+priv fn persist_refreshed_cred(provider: Provider, cred: Cred, now_ms: i64) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if provider.kind == "claude" { persist_claude_cred(provider, cred) }
+    else if provider.kind == "grok" { persist_grok_cred(provider, cred) }
+    else if provider.kind == "opencode" { persist_opencode_cred(provider, cred, now_ms) }
+}
+
+/// Serialized single-flight credential refresh/reload:
+/// 1) Reuses a fresh token already placed in `store` by another worker.
+/// 2) Adopts a fresh token already written to disk/keychain/sqlite by the CLI.
+/// 3) Otherwise exchanges the OAuth refresh token directly with the provider, persists
+///    the rotated tokens back to the local CLI store, and updates `store`.
+fn refresh_or_reload_provider(
+    store: view std.sync.Shared<std.sync.Mutex<Vec<Provider>>>,
+    refresh_lock: view std.sync.Shared<std.sync.Mutex<u64>>,
+    provider_idx: u64,
+    stale: Provider,
+    now_ms: i64,
+    force_refresh: bool,
+) -> Option<Provider>
+    needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+{
+    std.sync.Shared.with_mutex(refresh_lock) { _ =>
+        let cur = std.sync.Shared.with_mutex(store) { ps => ps[provider_idx].clone() }
+        if !cur.key.is_empty() && (cur.key != stale.key || cur.auth != stale.auth) && !needs_proactive_refresh(cur.auth, cur.refresh, cur.expires_at, now_ms) {
+            return .Some(cur)
+        }
+        let target = cur.clone()
+        if load_cred(stale.kind) is .Some(disk_cred) {
+            let disk_fresh = !needs_proactive_refresh(disk_cred.auth, disk_cred.refresh, disk_cred.expires_at, now_ms)
+            if cred_changed(stale, disk_cred) && (disk_fresh || !force_refresh) {
+                let updated = std.sync.Shared.with_mutex(store) { ps =>
+                    let next = apply_cred(ps[provider_idx], disk_cred)
+                    ps[provider_idx] = next.clone()
+                    next
+                }
+                std.sys.Stdio.eprintln("llm-cli-router: reloaded ${updated.name} credentials after expiry error")
+                return .Some(updated)
+            }
+            if !disk_cred.refresh.is_empty() {
+                target = apply_cred(target, disk_cred)
+            }
+        }
+        if refresh_provider_oauth(target, now_ms) is .Some(refreshed) {
+            persist_refreshed_cred(target, refreshed, now_ms)
+            let updated = std.sync.Shared.with_mutex(store) { ps =>
+                let next = apply_cred(ps[provider_idx], refreshed)
+                ps[provider_idx] = next.clone()
+                next
+            }
+            std.sys.Stdio.eprintln("llm-cli-router: refreshed ${updated.name} OAuth token")
+            return .Some(updated)
+        }
+        .None
+    }
+}
+
+/// Runs a native completion with zero-touch OAuth refresh:
+/// proactively refreshes near-expiry tokens before sending, and on any expiry/auth error
+/// reloads from local CLI storage or exchanges the refresh token and retries once.
+fn native_complete_auto_reload(
+    store: view std.sync.Shared<std.sync.Mutex<Vec<Provider>>>,
+    refresh_lock: view std.sync.Shared<std.sync.Mutex<u64>>,
+    provider_idx: u64,
+    model: str,
+    path: str,
+    body_bytes: [u8],
+) -> http.Response
+    needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock }
+{
+    let now_ms = std.time.wall_ns() / 1_000_000i64
+    let provider = std.sync.Shared.with_mutex(store) { ps => ps[provider_idx].clone() }
+    if needs_proactive_refresh(provider.auth, provider.refresh, provider.expires_at, now_ms) {
+        if refresh_or_reload_provider(store, refresh_lock, provider_idx, provider, now_ms, false) is .Some(fresh) {
+            provider = fresh
+        }
+    }
+    let first = native_attempt(provider, model, path, body_bytes)
+    if !first.expiry_error {
+        return first.response
+    }
+    let .Some(fresh) = refresh_or_reload_provider(store, refresh_lock, provider_idx, provider, now_ms, true) else {
+        return first.response
+    }
+    native_complete(fresh, model, path, body_bytes)
 }
 
 /// Grok's live model catalogue (`GET <base>/models`); `.None` on any failure.

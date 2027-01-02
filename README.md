@@ -6,7 +6,7 @@ An OpenRouter-style gateway in one Blood executable. One loopback address in fro
 
 ## Status
 
-Version 0.1.0. Currently a single executable built with Blood 0.0.30, verified on **macOS arm64**; Linux is untested. No binary is committed to the repository.
+Version 0.2.0. Currently a single executable built with Blood 0.0.30, verified on **macOS arm64**; Linux is untested. No binary is committed to the repository.
 
 The four CLI providers (Claude, Devin, OpenCode, Grok) are native in-router providers written in Blood ([ADR 0008](docs/adr/0008-native-cli-providers.md)); the router reads each CLI's local login and speaks its wire protocol itself. There is no caller key and no provider API key; trust is loopback only ([ADR 0009](docs/adr/0009-no-keys-loopback-trust.md)).
 
@@ -74,6 +74,7 @@ The tests are Blood tests in `src/*_tests.blood`: routing and model swap, catalo
 
 ## Docs
 
+- [docs/clients/README.md](docs/clients/README.md) — client configuration guides: [OpenCode](docs/clients/opencode.md), [Karya](docs/clients/karya.md), [Pi](docs/clients/pi.md), [T3 Code](docs/clients/t3code.md)
 - [SPEC.md](SPEC.md) — behaviour and config contract
 - [HANDOVER.md](HANDOVER.md) — current status, tested/untested, next steps
 - [docs/README.md](docs/README.md) — documentation index
@@ -82,30 +83,43 @@ The tests are Blood tests in `src/*_tests.blood`: routing and model swap, catalo
 - [TERMS.md](TERMS.md) and [PRIVACY.md](PRIVACY.md) — legal terms and data handling
 
 
-## Run as a macOS service and use from Karya
+## Run as a background service
 
-`scripts/install-macos-service.sh` installs `~/.local/bin/llm-cli-router` as a per-user LaunchAgent (`com.muthuishere.llm-cli-router`): it starts at login, restarts if it exits, writes logs to `~/Library/Logs/llm-cli-router*.log`, and includes the local `CLAUDE_CONFIG_DIR` when set. The router stays on loopback.
-
-```sh
-scripts/install-macos-service.sh
-curl -s http://127.0.0.1:4141/v1/providers
-```
-
-Register the running router as a Karya provider (no key; Karya writes `~/.config/karya/providers.yaml`):
+`llm-cli-router` has a built-in service installer for **macOS** (per-user LaunchAgent `com.muthuishere.llm-cli-router`) and **Linux** (`systemd --user` unit `llm-cli-router.service`). It starts at login, restarts on exit, keeps the router on loopback, and preserves `CLAUDE_CONFIG_DIR` when set:
 
 ```sh
-karya connect llm-cli-router -no-key -url http://127.0.0.1:4141/v1
+./llm-cli-router service install          # install and start (creates ~/.config/llmclirouter/config.yaml if missing)
+./llm-cli-router service status           # check whether the service is running
+./llm-cli-router service uninstall        # stop and remove the service
 ```
 
-Do not pass `-model`: Karya then discovers **all** models from the router's `GET /v1/models` dynamically, the same way it does for OpenRouter, and caches them for 7 days in `~/.karya/cache/models/llm-cli-router.json`. With the current config that is 53 models; refresh with `/models llm-cli-router refresh` or by deleting that cache file.
+Aliases `install-service`, `uninstall-service`, and `service-status` also work. You can pass an explicit config path (`./llm-cli-router service install /path/to/config.yaml`) or override the binary path with `LLM_ROUTER_BIN`. On macOS, `scripts/install-macos-service.sh` remains available as a shell alternative that also copies `./llm-cli-router` into `~/.local/bin/llm-cli-router`.
 
-To make the free model the default for Karya, set:
+## Client configuration guides
+
+Auto-configure supported coding agents in one command (supports `--url`, `--model`, `--dry-run`):
+
+```sh
+./llm-cli-router configure karya          # connects Karya with dynamic model discovery
+./llm-cli-router configure opencode       # merges provider into ~/.config/opencode/opencode.json
+./llm-cli-router configure pi             # merges provider into ~/.pi/agent/models.json
+./llm-cli-router configure t3code         # configures OpenCode for T3 Code + prints UI steps
+```
+
+Full per-client guides live in [docs/clients/](docs/clients/README.md):
+
+- **[OpenCode](docs/clients/opencode.md)** — `llm-cli-router configure opencode` (writes `@ai-sdk/openai-compatible` provider in `~/.config/opencode/opencode.json`).
+- **[Karya](docs/clients/karya.md)** — `llm-cli-router configure karya` (runs `karya connect llm-cli-router -no-key -url http://127.0.0.1:4141/v1` without `-model` so Karya dynamically discovers all models from `GET /v1/models` and caches them in `~/.karya/cache/models/llm-cli-router.json`).
+- **[Pi (`pi-coding-agent`)](docs/clients/pi.md)** — `llm-cli-router configure pi` (writes `openai-completions` provider in `~/.pi/agent/models.json`).
+- **[T3 Code](docs/clients/t3code.md)** — `llm-cli-router configure t3code` (connects via OpenCode provider) or OpenAI/Codex provider environment override (`OPENAI_BASE_URL=http://127.0.0.1:4141/v1`).
+
+For Karya, set the default model in `~/.config/karya/providers.yaml`:
 
 ```yaml
 model: llm-cli-router/devin/swe-2-flash-medium
 ```
 
-`karya connect` writes `noKey: true` and no `models` map, so Karya discovers all 53 router models dynamically. Karya's `providers test` command currently rejects `noKey` local providers (tracked in https://github.com/muthuishere/karya/issues/19), but `karya -p "..."` and `KARYA_MODEL=llm-cli-router/<provider>/<model>` work correctly (verified).
+Karya's `providers test` command currently rejects `noKey` local providers (tracked in https://github.com/muthuishere/karya/issues/19), but `karya -p "..."` and `KARYA_MODEL=llm-cli-router/<provider>/<model>` work correctly (verified).
 
 ## Deploy
 

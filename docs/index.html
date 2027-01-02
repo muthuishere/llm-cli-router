@@ -183,10 +183,11 @@
     <a class="brand" href="#top" aria-label="llm-cli-router home">
       <svg viewBox="0 0 32 32" fill="none" aria-hidden="true"><rect x="1" y="1" width="30" height="30" rx="8" fill="var(--accent)"/><path d="M8 10.5h5.5a4 4 0 0 1 4 4v3a4 4 0 0 0 4 4H24" stroke="#fff" stroke-width="2.2" stroke-linecap="round"/><circle cx="8" cy="10.5" r="2" fill="#fff"/><circle cx="24" cy="21.5" r="2" fill="#fff"/></svg>
       llm-cli-router
-      <span class="ver">v0.1.0</span>
+      <span class="ver">v0.2.0</span>
     </a>
     <nav class="site-nav" aria-label="Main">
       <a href="#install">Install</a>
+      <a href="#clients">Clients</a>
       <a href="#endpoint">API</a>
       <a href="#providers">Providers</a>
       <a href="#config">Config</a>
@@ -262,11 +263,11 @@
       <div class="sec-head">
         <span class="kicker">Quick start</span>
         <h2>Start in a minute.</h2>
-        <p>Download the macOS arm64 binary from the <a href="https://github.com/muthuishere/llm-cli-router/releases/tag/v0.1.0">v0.1.0 release</a> (or build from source with Blood 0.0.30).</p>
+        <p>Download the macOS arm64 binary from the <a href="https://github.com/muthuishere/llm-cli-router/releases/tag/v0.2.0">v0.2.0 release</a> (or build from source with Blood 0.0.30).</p>
       </div>
       <div class="code-wrap">
         <button class="copy" type="button">Copy</button>
-        <pre>gh release download v0.1.0 -R muthuishere/llm-cli-router -p llm-cli-router-darwin-arm64
+        <pre>gh release download v0.2.0 -R muthuishere/llm-cli-router -p llm-cli-router-darwin-arm64
 mv llm-cli-router-darwin-arm64 llm-cli-router
 chmod +x llm-cli-router
 ./llm-cli-router</pre>
@@ -275,6 +276,16 @@ chmod +x llm-cli-router
         <div class="step"><span class="n">1</span><h3>Start the router</h3><p>It reads <code>~/.config/llmclirouter/config.yaml</code> (else <code>./config.yaml</code>) and listens on loopback at <code>127.0.0.1:4141</code>.</p></div>
         <div class="step"><span class="n">2</span><h3>Open the connect page</h3><p>Visit <code>http://127.0.0.1:4141</code> for copy-ready examples. A provider without a local login is skipped as <code>available: false</code>.</p></div>
         <div class="step"><span class="n">3</span><h3>Point your client</h3><p>Set any OpenAI client's base URL to <code>http://127.0.0.1:4141/v1</code>, use any placeholder key and a model id like <code>opencode/deepseek-v4.1-flash</code>.</p></div>
+      </div>
+      <div id="service" style="margin-top:32px;">
+        <h3>Install as a background service</h3>
+        <p class="side-note" style="margin:0 0 12px;">Keep <code>llm-cli-router</code> running at login as a per-user macOS LaunchAgent or Linux <code>systemd --user</code> service (creates <code>~/.config/llmclirouter/config.yaml</code> if missing):</p>
+        <div class="code-wrap">
+          <button class="copy" type="button">Copy</button>
+          <pre>./llm-cli-router service install
+./llm-cli-router service status
+./llm-cli-router service uninstall</pre>
+        </div>
       </div>
       <div id="source" style="margin-top:32px;">
         <h3>Build with Blood</h3>
@@ -398,6 +409,92 @@ reply = client.chat.completions.create(
     </div>
   </section>
 
+  <section id="clients">
+    <div class="wrap">
+      <div class="sec-head">
+        <span class="kicker">Agent &amp; Editor Setup</span>
+        <h2>Configure OpenCode, Karya, Pi and T3 Code.</h2>
+        <p>Run <code>./llm-cli-router configure &lt;karya|opencode|pi|t3code&gt;</code>, or point any client at <code>http://127.0.0.1:4141/v1</code> with a placeholder API key. Full guides live in <a href="https://github.com/muthuishere/llm-cli-router/tree/main/docs/clients">docs/clients/</a>.</p>
+      </div>
+      <div class="grid-2">
+        <div>
+          <h3>OpenCode (<code>~/.config/opencode/opencode.json</code>)</h3>
+          <div class="code-wrap">
+            <button class="copy" type="button">Copy</button>
+            <pre>{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "llm-cli-router/devin/swe-2-flash-medium",
+  "providers": {
+    "llm-cli-router": {
+      "name": "llm-cli-router",
+      "npm": "@ai-sdk/openai-compatible",
+      "options": {
+        "baseURL": "http://127.0.0.1:4141/v1",
+        "apiKey": "none"
+      },
+      "models": {
+        "devin/swe-2-flash-medium": { "name": "Devin SWE 2 Flash" },
+        "opencode/deepseek-v4.1-flash": { "name": "DeepSeek v4.1 Flash" },
+        "claude/claude-sonnet-5-5": { "name": "Claude Sonnet 5.5" },
+        "grok/grok-4.7": { "name": "Grok 4.7" }
+      }
+    }
+  }
+}</pre>
+          </div>
+          <p class="side-note"><a href="https://github.com/muthuishere/llm-cli-router/blob/main/docs/clients/opencode.md">Full OpenCode guide</a></p>
+        </div>
+        <div>
+          <h3>Karya (<code>~/.config/karya/providers.yaml</code>)</h3>
+          <div class="code-wrap">
+            <button class="copy" type="button">Copy</button>
+            <pre># One-command setup (dynamic model discovery from GET /v1/models)
+./llm-cli-router configure karya
+
+# Or set a default model too:
+./llm-cli-router configure karya --model devin/swe-2-flash-medium</pre>
+          </div>
+          <p class="side-note">Do not pass <code>-model</code>; Karya caches discovered models for 7 days. <a href="https://github.com/muthuishere/llm-cli-router/blob/main/docs/clients/karya.md">Full Karya guide</a></p>
+        </div>
+        <div>
+          <h3>Pi (<code>~/.pi/agent/models.json</code>)</h3>
+          <div class="code-wrap">
+            <button class="copy" type="button">Copy</button>
+            <pre>{
+  "providers": {
+    "llm-cli-router": {
+      "baseUrl": "http://127.0.0.1:4141/v1",
+      "api": "openai-completions",
+      "apiKey": "none",
+      "models": [
+        { "id": "devin/swe-2-flash-medium", "name": "Devin SWE 2 Flash", "contextWindow": 128000, "maxTokens": 8192, "reasoning": false },
+        { "id": "opencode/deepseek-v4.1-flash", "name": "DeepSeek v4.1 Flash", "contextWindow": 128000, "maxTokens": 8192, "reasoning": false }
+      ]
+    }
+  }
+}</pre>
+          </div>
+          <p class="side-note">Run <code>/model</code> in Pi to hot-reload and pick a model. <a href="https://github.com/muthuishere/llm-cli-router/blob/main/docs/clients/pi.md">Full Pi guide</a></p>
+        </div>
+        <div>
+          <h3>T3 Code</h3>
+          <div class="code-wrap">
+            <button class="copy" type="button">Copy</button>
+            <pre># Recommended: use T3 Code's OpenCode provider
+# 1. Configure ~/.config/opencode/opencode.json (left)
+# 2. T3 Code -> Settings -> Providers -> OpenCode
+# 3. Add models: llm-cli-router/devin/swe-2-flash-medium
+
+# Alternative (OpenAI / Codex provider env):
+OPENAI_BASE_URL=http://127.0.0.1:4141/v1
+OPENAI_API_KEY=none</pre>
+          </div>
+          <p class="side-note">Do not point T3 Code's Claude driver at <code>llm-cli-router</code> (inbound API is OpenAI-compatible). <a href="https://github.com/muthuishere/llm-cli-router/blob/main/docs/clients/t3code.md">Full T3 Code guide</a></p>
+        </div>
+      </div>
+    </div>
+  </section>
+
   <section id="providers">
     <div class="wrap">
       <div class="sec-head">
@@ -480,7 +577,8 @@ providers:
         <p>Design decisions, exact endpoint rules, tested surface and the legal terms live in the repository.</p>
       </div>
       <div class="docs-grid">
-        <a class="doc-link" href="https://github.com/muthuishere/llm-cli-router/blob/main/README.md"><strong>README</strong><span>Run, config, caveats and limits</span></a>
+        <a class="doc-link" href="https://github.com/muthuishere/llm-cli-router/blob/main/docs/clients/README.md"><strong>Client guides</strong><span>OpenCode, Karya, Pi and T3 Code setup</span></a>
+        <a class="doc-link" href="https://github.com/muthuishere/llm-cli-router/blob/main/README.md"><strong>README</strong><span>Run, service install, config, caveats and limits</span></a>
         <a class="doc-link" href="https://github.com/muthuishere/llm-cli-router/blob/main/SPEC.md"><strong>SPEC</strong><span>Endpoints, rules and acceptance</span></a>
         <a class="doc-link" href="https://github.com/muthuishere/llm-cli-router/blob/main/HANDOVER.md"><strong>HANDOVER</strong><span>Tested surface, deploy state, next steps</span></a>
         <a class="doc-link" href="https://github.com/muthuishere/llm-cli-router/tree/main/docs/adr"><strong>ADRs</strong><span>Why it is built this way</span></a>

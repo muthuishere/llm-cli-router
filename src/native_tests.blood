@@ -304,3 +304,289 @@ test "multi-turn tool result reaches OpenCode and Grok request bodies" {
     assert nstr(nat(input, 2) ?? input, "call_id") == "call_1"
     assert nstr(nat(input, 2) ?? input, "output") == "42"
 }
+
+test "is_expiry_error detects 401, expiry/revocation messages and 403 auth errors" {
+    assert is_expiry_error(401, "")
+    assert is_expiry_error(401, "unauthorized")
+    assert is_expiry_error(500, "{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"OAuth token has expired\"}}")
+    assert is_expiry_error(403, "OAuth access token has been revoked")
+    assert is_expiry_error(403, "invalid token")
+    assert is_expiry_error(200, "unauthenticated: invalid api key")
+    assert !is_expiry_error(429, "rate limit exceeded")
+    assert !is_expiry_error(500, "internal server error")
+    assert !is_expiry_error(403, "forbidden model access")
+}
+
+test "devin error trailer includes code for unauthenticated expiry detection" {
+    let ebody = "{\"error\":{\"code\":\"unauthenticated\",\"message\":\"invalid key\"}}"
+    let eb = std.bytes.Bytes.new()
+    eb.push_byte(2)
+    eb.push_u32_be(ebody.len().to_u32())
+    eb.push_str(ebody)
+    let e_env = std.bytes.Bytes.into_vec(move eb)
+    let er = devin_parse_bytes(std.bytes.of_str(std.text.from_utf8(e_env) catch { Malformed { .. } => "" }))
+    assert er.err == "unauthenticated: invalid key"
+    assert is_expiry_error(200, er.err)
+}
+
+test "auto reload: reloads claude credentials on expiry error and updates shared store" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Process.Test, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("llm-router-reload")?
+        defer td.close_quiet()
+        let cred_path = std.path.join(td.path(), ".credentials.json")
+        std.sys.write_text(cred_path, "{\"claudeAiOauth\":{\"accessToken\":\"fresh_tok\",\"refreshToken\":\"ref_2\",\"expiresAt\":9999999999000}}")?
+        let env = std.sys.EnvMap.empty().set("CLAUDE_CONFIG_DIR", td.path())?
+        let p = nt_provider("claude", "http://127.0.0.1:9999/v1", "stale_tok", "oauth")
+        let ps: Vec<Provider> = [p]
+        let store = std.sync.Shared.new_mutex(ps)
+        defer store.release_mutex()
+        let rlock = std.sync.Shared.new_mutex(0u64)
+        defer rlock.release_mutex()
+        let stub = http.ClientStubConfig.empty().with_route(http.StubRoute.text(
+            http.Method.Post,
+            http.StubMatch.Exact { path: "/v1/messages" },
+            401,
+            "{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"OAuth token has expired\"}}",
+        ))
+        let body = "{\"model\":\"claude/claude-sonnet-5-5\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+        provide { http.Client.Stub(move stub), std.sys.Env.Fixed(move env) } {
+            let _ = native_complete_auto_reload(store, rlock, 0, "claude-sonnet-5-5", "chat/completions", std.bytes.of_str(body))
+            let updated_key = std.sync.Shared.with_mutex(store) { ps => ps[0].key.clone() }
+            assert updated_key == "fresh_tok"
+            let log = std.sys.Stdio.Capture.stderr_text()?
+            assert log.contains("reloaded claude credentials after expiry error")
+        }
+    }
+}
+
+test "auto reload: skips reload on non-expiry error and skips retry when token unchanged" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Process.Test, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("llm-router-noreload")?
+        defer td.close_quiet()
+        let cred_path = std.path.join(td.path(), ".credentials.json")
+        std.sys.write_text(cred_path, "{\"claudeAiOauth\":{\"accessToken\":\"fresh_tok\",\"refreshToken\":\"ref_2\",\"expiresAt\":9999999999000}}")?
+        let env1 = std.sys.EnvMap.empty().set("CLAUDE_CONFIG_DIR", td.path())?
+        let p = nt_provider("claude", "http://127.0.0.1:9999/v1", "stale_tok", "oauth")
+        let ps: Vec<Provider> = [p]
+        let store = std.sync.Shared.new_mutex(ps)
+        defer store.release_mutex()
+        let rlock = std.sync.Shared.new_mutex(0u64)
+        defer rlock.release_mutex()
+        let stub429 = http.ClientStubConfig.empty().with_route(http.StubRoute.text(
+            http.Method.Post,
+            http.StubMatch.Exact { path: "/v1/messages" },
+            429,
+            "{\"error\":{\"message\":\"rate limit exceeded\"}}",
+        ))
+        let body = "{\"model\":\"claude/claude-sonnet-5-5\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+        provide { http.Client.Stub(move stub429), std.sys.Env.Fixed(move env1) } {
+            let reply = native_complete_auto_reload(store, rlock, 0, "claude-sonnet-5-5", "chat/completions", std.bytes.of_str(body))
+            assert reply.status == 502
+            let cur_key = std.sync.Shared.with_mutex(store) { ps => ps[0].key.clone() }
+            assert cur_key == "stale_tok"
+        }
+
+        // Now write the SAME token as in store and trigger 401 with failing refresh: should not log reload.
+        std.sys.write_text(cred_path, "{\"claudeAiOauth\":{\"accessToken\":\"stale_tok\",\"refreshToken\":\"ref_1\",\"expiresAt\":1000}}")?
+        let env2 = std.sys.EnvMap.empty()
+            .set("CLAUDE_CONFIG_DIR", td.path())?
+            .set("CLAUDE_OAUTH_TOKEN_URL", "http://127.0.0.1:9999/v1/oauth/token")?
+        let stub401 = http.ClientStubConfig.empty()
+            .with_route(http.StubRoute.text(
+                http.Method.Post,
+                http.StubMatch.Exact { path: "/v1/messages" },
+                401,
+                "{\"error\":{\"message\":\"token expired\"}}",
+            ))
+            .with_route(http.StubRoute.text(
+                http.Method.Post,
+                http.StubMatch.Exact { path: "/v1/oauth/token" },
+                400,
+                "{\"error\":\"invalid_grant\"}",
+            ))
+        provide { http.Client.Stub(move stub401), std.sys.Env.Fixed(move env2) } {
+            let reply = native_complete_auto_reload(store, rlock, 0, "claude-sonnet-5-5", "chat/completions", std.bytes.of_str(body))
+            assert reply.status == 502
+            let log = std.sys.Stdio.Capture.stderr_text()?
+            assert !log.contains("reloaded")
+            assert !log.contains("refreshed")
+        }
+    }
+}
+
+test "auto reload: picks up credentials already reloaded by another worker" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        let env = std.sys.EnvMap.empty()
+        let fresh = nt_provider("claude", "http://127.0.0.1:9999/v1", "already_fresh", "oauth")
+        let stale = nt_provider("claude", "http://127.0.0.1:9999/v1", "old_tok", "oauth")
+        let ps: Vec<Provider> = [fresh]
+        let store = std.sync.Shared.new_mutex(ps)
+        defer store.release_mutex()
+        let rlock = std.sync.Shared.new_mutex(0u64)
+        defer rlock.release_mutex()
+        let stub = http.ClientStubConfig.empty()
+        provide { http.Client.Stub(move stub), std.sys.Env.Fixed(move env) } {
+            let got = refresh_or_reload_provider(store, rlock, 0, stale, 0, true)
+            assert got.is_some()
+            if got is .Some(p) { assert p.key == "already_fresh" }
+        }
+    }
+}
+
+test "oauth refresh: claude proactively refreshes near-expiry token and persists to credentials.json" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Process.Test, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("llm-router-claude-refresh")?
+        defer td.close_quiet()
+        let cred_path = std.path.join(td.path(), ".credentials.json")
+        std.sys.write_text(
+            cred_path,
+            "{\"claudeAiOauth\":{\"accessToken\":\"expiring_tok\",\"refreshToken\":\"old_ref\",\"expiresAt\":50000,\"subscriptionType\":\"max\"},\"other\":true}",
+        )?
+        let env = std.sys.EnvMap.empty()
+            .set("CLAUDE_CONFIG_DIR", td.path())?
+            .set("CLAUDE_OAUTH_TOKEN_URL", "http://127.0.0.1:9999/v1/oauth/token")?
+        let p = Provider {
+            name: "claude", base: "http://127.0.0.1:9999/v1", key: "expiring_tok", models: [],
+            available: true, kind: "claude", auth: "oauth", refresh: "old_ref",
+            expires_at: 50_000i64, auth_file: cred_path.clone(), source: "file",
+        }
+        let ps: Vec<Provider> = [p]
+        let store = std.sync.Shared.new_mutex(ps)
+        defer store.release_mutex()
+        let rlock = std.sync.Shared.new_mutex(0u64)
+        defer rlock.release_mutex()
+        let stub = http.ClientStubConfig.empty()
+            .with_route(http.StubRoute.text(
+                http.Method.Post,
+                http.StubMatch.Exact { path: "/v1/oauth/token" },
+                200,
+                "{\"access_token\":\"new_claude_tok\",\"refresh_token\":\"new_claude_ref\",\"expires_in\":7200}",
+            ))
+            .with_route(http.StubRoute.text(
+                http.Method.Post,
+                http.StubMatch.Exact { path: "/v1/messages" },
+                200,
+                "{\"id\":\"msg_1\",\"content\":[{\"type\":\"text\",\"text\":\"hello\"}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}",
+            ))
+        let body = "{\"model\":\"claude/claude-sonnet-5-5\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+        provide { http.Client.Stub(move stub), std.sys.Env.Fixed(move env) } {
+            let reply = native_complete_auto_reload(store, rlock, 0, "claude-sonnet-5-5", "chat/completions", std.bytes.of_str(body))
+            assert reply.status == 200
+            let updated = std.sync.Shared.with_mutex(store) { ps => ps[0].clone() }
+            assert updated.key == "new_claude_tok"
+            assert updated.refresh == "new_claude_ref"
+            assert updated.expires_at == 7_200_000i64
+            let saved = std.sys.Fs.read_text(cred_path)?
+            assert saved.contains("\"accessToken\":\"new_claude_tok\"")
+            assert saved.contains("\"refreshToken\":\"new_claude_ref\"")
+            assert saved.contains("\"subscriptionType\":\"max\"")
+            assert saved.contains("\"other\":true")
+        }
+    }
+}
+
+test "oauth refresh: grok discovers token endpoint, refreshes and persists to auth.json" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Process.Test, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("llm-router-grok-refresh")?
+        defer td.close_quiet()
+        let auth_path = std.path.join(td.path(), "auth.json")
+        std.sys.write_text(
+            auth_path,
+            "{\"https://auth.x.ai::cid_1\":{\"key\":\"old_grok_tok\",\"refresh_tok_field\":\"grok_ref_123456789012345\",\"oidc_issuer\":\"http://127.0.0.1:9999\",\"expires_at\":\"2023-11-14T22:13:20Z\",\"email\":\"a@b.com\"}}",
+        )?
+        let p = Provider {
+            name: "grok", base: "http://127.0.0.1:9999/v1", key: "old_grok_tok", models: [],
+            available: true, kind: "grok", auth: "oauth", refresh: "grok_ref_123456789012345",
+            expires_at: 1_700_000_000_000i64, client_id: "cid_1", issuer: "http://127.0.0.1:9999",
+            refresh_key: "refresh_tok_field", auth_file: auth_path.clone(),
+            outer_key: "https://auth.x.ai::cid_1", source: "file",
+        }
+        let stale = p.clone()
+        let ps: Vec<Provider> = [p]
+        let store = std.sync.Shared.new_mutex(ps)
+        defer store.release_mutex()
+        let rlock = std.sync.Shared.new_mutex(0u64)
+        defer rlock.release_mutex()
+        let env = std.sys.EnvMap.empty().set("GROK_AUTH_FILE", auth_path.clone())?
+        let stub = http.ClientStubConfig.empty()
+            .with_route(http.StubRoute.text(
+                http.Method.Get,
+                http.StubMatch.Exact { path: "/.well-known/openid-configuration" },
+                200,
+                "{\"token_endpoint\":\"http://127.0.0.1:9999/oauth2/token\"}",
+            ))
+            .with_route(http.StubRoute.text(
+                http.Method.Post,
+                http.StubMatch.Exact { path: "/oauth2/token" },
+                200,
+                "{\"access_token\":\"new_grok_tok\",\"refresh_token\":\"new_grok_ref_9876543210\",\"expires_in\":3600}",
+            ))
+        provide { http.Client.Stub(move stub), std.sys.Env.Fixed(move env) } {
+            let got = refresh_or_reload_provider(store, rlock, 0, stale, 1_700_000_000_000i64, true)
+            assert got.is_some()
+            if got is .Some(u) {
+                assert u.key == "new_grok_tok"
+                assert u.refresh == "new_grok_ref_9876543210"
+            }
+            let saved = std.sys.Fs.read_text(auth_path)?
+            assert saved.contains("\"key\":\"new_grok_tok\"")
+            assert saved.contains("\"refresh_tok_field\":\"new_grok_ref_9876543210\"")
+            assert saved.contains("\"email\":\"a@b.com\"")
+        }
+    }
+}
+
+test "oauth refresh: opencode refreshes via device token endpoint and persists to sqlite" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Process.Test, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("llm-router-oc-refresh")?
+        defer td.close_quiet()
+        let db_path = std.path.join(td.path(), "opencode.db")
+        {
+            let db = bsqlite.Database.open_rw(db_path.clone())?
+            defer db.close()
+            let _ = db.exec("create table credential (id text primary key, integration_id text, value text, active integer, time_updated integer)")?
+            let _ = db.exec_params(
+                "insert into credential (id, integration_id, value, active, time_updated) values (?, 'opencode', ?, 1, 100)",
+                [
+                    bsqlite.OwnedVal.text("cred_1"),
+                    bsqlite.OwnedVal.text("{\"type\":\"oauth\",\"access\":\"old_oc\",\"refresh\":\"old_oc_ref\",\"expires\":1700000000000,\"metadata\":{\"server\":\"http://127.0.0.1:9999/console\"}}"),
+                ],
+            )?
+        }
+
+        let p = Provider {
+            name: "opencode", base: "http://127.0.0.1:9999/v1", key: "old_oc", models: [],
+            available: true, kind: "opencode", auth: "oauth", refresh: "old_oc_ref",
+            expires_at: 1_700_000_000_000i64, issuer: "http://127.0.0.1:9999/console",
+            source: "sqlite", db_path: db_path.clone(), cred_id: "cred_1",
+        }
+        let stale = p.clone()
+        let ps: Vec<Provider> = [p]
+        let store = std.sync.Shared.new_mutex(ps)
+        defer store.release_mutex()
+        let rlock = std.sync.Shared.new_mutex(0u64)
+        defer rlock.release_mutex()
+        let env = std.sys.EnvMap.empty().set("OPENCODE_DB", db_path.clone())?
+        let stub = http.ClientStubConfig.empty()
+            .with_route(http.StubRoute.text(
+                http.Method.Post,
+                http.StubMatch.Exact { path: "/console/auth/device/token" },
+                200,
+                "{\"access_token\":\"new_oc_tok\",\"refresh_token\":\"new_oc_ref\",\"expires_in\":3600}",
+            ))
+        provide { http.Client.Stub(move stub), std.sys.Env.Fixed(move env) } {
+            let got = refresh_or_reload_provider(store, rlock, 0, stale, 1_700_000_000_000i64, true)
+            assert got.is_some()
+            if got is .Some(u) {
+                assert u.key == "new_oc_tok"
+                assert u.refresh == "new_oc_ref"
+            }
+            let db2 = bsqlite.Database.open(db_path)?
+            defer db2.close()
+            let rows = db2.query("select value from credential where id = 'cred_1'")?
+            let raw = if rows.cell(0, 0) is .Some(c) { c.as_str() ?? "" } else { "" }
+            assert raw.contains("\"access\":\"new_oc_tok\"")
+            assert raw.contains("\"refresh\":\"new_oc_ref\"")
+        }
+    }
+}

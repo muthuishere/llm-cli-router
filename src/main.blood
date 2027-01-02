@@ -100,9 +100,20 @@ priv layer Exchange.Front(gateway: Gateway): http.Exchange {
     }
 }
 
+priv fn capture_env_snapshot() -> std.sys.EnvMap needs { std.sys.Env } {
+    let out = std.sys.EnvMap.empty()
+    for entry in std.sys.Env.vars_bytes() {
+        let prev = out.clone()
+        out = prev.set_bytes(entry.key.view_of(), entry.value.view_of()) catch { _ => out }
+    }
+    out
+}
+
 /// Runs on a worker. OpenAI-native providers only prepare the upstream call; the reactor streams it.
 /// Native CLI kinds translate the OpenAI request, call the provider and translate the reply back.
-priv layer WorkerHandler.Forward(gateway: Gateway): http.WorkerHandler needs { http.Client } {
+priv layer WorkerHandler.Forward(gateway: Gateway, store: std.sync.Shared<std.sync.Mutex<Vec<Provider>>>, refresh_lock: std.sync.Shared<std.sync.Mutex<u64>>, env_snap: std.sys.EnvMap): http.WorkerHandler
+    needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock }
+{
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         try {
             let body = req.body_bytes()
@@ -122,7 +133,9 @@ priv layer WorkerHandler.Forward(gateway: Gateway): http.WorkerHandler needs { h
                 if path == "embeddings" {
                     return http.Outcome.Reply(refuse(400, "unsupported", "The ${provider.kind} provider has no embeddings endpoint."))
                 }
-                return http.Outcome.Reply(native_complete(provider, target.model, path, body))
+                return http.Outcome.Reply(provide { std.sys.Env.Fixed(env_snap.clone()) } {
+                    native_complete_auto_reload(store, refresh_lock, target.provider, target.model, path, body)
+                })
             }
             let out = http.ClientRequest.post("${provider.base}/$path")
                 .with_bytes_body(with_model(body, spot, target.model))
@@ -477,6 +490,11 @@ priv fn serve(path: str) -> u8
     // Providers come only from the config file, so plain HTTP and private addresses are the owner's choice.
     let client = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
     let providers = provide { http.Client.Reactor(client) } { open_providers(config)? }
+    let shared_providers = std.sync.Shared.new_mutex(providers.clone())
+    defer shared_providers.release_mutex()
+    let refresh_lock = std.sync.Shared.new_mutex(0u64)
+    defer refresh_lock.release_mutex()
+    let env_snap = capture_env_snapshot()
     let models_json = models_reply(providers)
     let gateway = Gateway { providers, models_json }
 
@@ -493,7 +511,7 @@ priv fn serve(path: str) -> u8
     defer handle.release()
     let pipe = http.PipeConfig { client, max_in_flight: MAX_STREAMS }
     std.sys.Stdio.eprintln("llm-cli-router: ready at http://127.0.0.1:${srv.port()}  (open it in a browser to connect)")
-    let fault: str = provide { http.SseHub.None, http.Client.Reactor(client), WorkerHandler.Forward(gateway) } {
+    let fault: str = provide { http.SseHub.None, http.Client.Reactor(client), WorkerHandler.Forward(gateway, shared_providers, refresh_lock, env_snap) } {
         scope {
             let workers = fork { pool.run() }
             defer pool.close()
@@ -527,6 +545,37 @@ priv fn default_config_path() -> str needs { std.sys.Env, std.sys.Fs } {
 pub fn main() -> u8 needs { std.sys.Host } {
     provide { http.DnsLookup, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live } {
         let args = std.os.args()
+        if args.len() > 0 {
+            let cmd = args[0].clone()
+            if cmd == "-h" || cmd == "--help" || cmd == "help" {
+                print_usage()
+                return 0
+            }
+            if cmd == "service" || cmd == "install-service" || cmd == "uninstall-service" || cmd == "service-status" {
+                return try {
+                    run_service_command(args)?
+                } catch {
+                    Stop { message } => {
+                        std.sys.Stdio.eprintln("llm-cli-router: $message")
+                        2
+                    },
+                }
+            }
+            if cmd == "configure" {
+                return try {
+                    provide { http.HostLookup.Cached(HOST_TTL_NS) } { run_configure_command(args)? }
+                } catch {
+                    Stop { message } => {
+                        std.sys.Stdio.eprintln("llm-cli-router: $message")
+                        2
+                    },
+                    std.sys.IoError { kind, .. } => {
+                        std.sys.Stdio.eprintln("llm-cli-router: could not start the address cache: $kind")
+                        2
+                    },
+                }
+            }
+        }
         let path = if args.len() > 0 { args[0].clone() } else { default_config_path() }
         try {
             provide { http.HostLookup.Cached(HOST_TTL_NS) } { serve(path)? }

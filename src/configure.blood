@@ -1,0 +1,581 @@
+/// Client auto-configuration (`llm-cli-router configure <karya|opencode|pi|t3code>`).
+namespace llm_cli_router
+
+priv struct ConfigureOpts {
+    client: str,
+    url: Option<str>,
+    model: Option<str>,
+    config_path: Option<str>,
+    dry_run: bool,
+}
+
+priv fn fallback_client_models() -> Vec<str> {
+    [
+        "devin/swe-2-flash-medium",
+        "opencode/deepseek-v4.1-flash",
+        "claude/claude-sonnet-5-5",
+        "grok/grok-4.7",
+    ]
+}
+
+priv fn normalize_base_url(raw: str) -> str {
+    let s = raw.trim().clone()
+    while s.ends_with("/") && s.len() > 1 {
+        s = s[0..s.len() - 1].clone()
+    }
+    if s.is_empty() { return "http://127.0.0.1:4141/v1" }
+    let scheme = s.find("://") catch { NotFound { .. } => return s }
+    let after_scheme = scheme + 3
+    let has_path = s.find_from("/", after_scheme) catch { NotFound { .. } => 0 }
+    if has_path == 0 {
+        return "${s}/v1"
+    }
+    s
+}
+
+priv fn normalize_router_model(model: str) -> str {
+    let s = model.trim().clone()
+    if s.starts_with("llm-cli-router/") { s } else { "llm-cli-router/$s" }
+}
+
+priv fn leading_spaces(line: str) -> u64 {
+    let i: u64 = 0
+    while i < line.len() && line.byte(i) == ' ' {
+        i += 1
+    }
+    i
+}
+
+priv fn spaces(n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(" ") }
+    out
+}
+
+priv fn set_karya_default_model(text: str, model: str) -> str {
+    let full = normalize_router_model(model)
+    let lines = text.lines()
+    let out: Vec<str> = []
+    let replaced = false
+    for line in lines {
+        if !replaced && leading_spaces(line) == 0 && line.starts_with("model:") {
+            out.push("model: $full")
+            replaced = true
+        } else {
+            out.push(line.clone())
+        }
+    }
+    if !replaced {
+        let with_model: Vec<str> = ["model: $full"]
+        for line in out { with_model.push(line.clone()) }
+        let joined = std.text.join(with_model, "\n")
+        return "${joined}\n"
+    }
+    let joined = std.text.join(out, "\n")
+    "${joined}\n"
+}
+
+priv fn upsert_karya_providers_yaml(existing: Option<str>, base_url: str, default_model: Option<str>) -> str {
+    let base_text = existing ?? ""
+    if base_text.trim().is_empty() {
+        let s = ""
+        if default_model is .Some(m) {
+            s.push("model: ${normalize_router_model(m)}\n")
+        }
+        s.push("providers:\n")
+        s.push("  llm-cli-router:\n")
+        s.push("    baseURL: $base_url\n")
+        s.push("    noKey: true\n")
+        return s
+    }
+
+    let text = if default_model is .Some(m) {
+        set_karya_default_model(base_text, m)
+    } else {
+        base_text.clone()
+    }
+
+    let lines = text.lines()
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let found_providers = false
+
+    while i < lines.len() {
+        let line = lines[i]
+        if !found_providers && leading_spaces(line) == 0 && line.trim() == "providers:" {
+            found_providers = true
+            out.push(line.clone())
+            i += 1
+
+            let child_indent: u64 = 2
+            let detected_indent = false
+            let inserted = false
+
+            while i < lines.len() {
+                let cur = lines[i]
+                let trimmed = cur.trim()
+                let indent = leading_spaces(cur)
+                if !trimmed.is_empty() && !trimmed.starts_with("#") && indent == 0 {
+                    break
+                }
+                if !trimmed.is_empty() && !trimmed.starts_with("#") && !detected_indent {
+                    child_indent = indent
+                    detected_indent = true
+                }
+                if !inserted && indent == child_indent && trimmed == "llm-cli-router:" {
+                    let pad = spaces(child_indent)
+                    let sub_pad = spaces(child_indent + 2)
+                    out.push("${pad}llm-cli-router:")
+                    out.push("${sub_pad}baseURL: $base_url")
+                    out.push("${sub_pad}noKey: true")
+                    inserted = true
+                    i += 1
+                    while i < lines.len() {
+                        let sub = lines[i]
+                        let sub_trim = sub.trim()
+                        let sub_indent = leading_spaces(sub)
+                        if sub_trim.is_empty() {
+                            i += 1
+                            continue
+                        }
+                        if sub_indent <= child_indent {
+                            break
+                        }
+                        i += 1
+                    }
+                    continue
+                }
+                out.push(cur.clone())
+                i += 1
+            }
+
+            if !inserted {
+                let pad = spaces(child_indent)
+                let sub_pad = spaces(child_indent + 2)
+                out.push("${pad}llm-cli-router:")
+                out.push("${sub_pad}baseURL: $base_url")
+                out.push("${sub_pad}noKey: true")
+            }
+            continue
+        }
+        out.push(line.clone())
+        i += 1
+    }
+
+    if !found_providers {
+        out.push("providers:")
+        out.push("  llm-cli-router:")
+        out.push("    baseURL: $base_url")
+        out.push("    noKey: true")
+    }
+
+    let joined = std.text.join(out, "\n")
+    "${joined}\n"
+}
+
+priv fn json_empty_obj() -> std.json.Value {
+    std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+}
+
+priv fn json_obj_set(move obj: std.json.Value, key: str, move val: std.json.Value) -> std.json.Value {
+    match move obj {
+        std.json.Value.Object { keys, values } => {
+            let n = std.buf.len(keys)
+            for i in 0..n {
+                if std.buf.get(keys, i) == key {
+                    std.buf.set(mut values, i, move val)
+                    return std.json.Value.Object { keys, values }
+                }
+            }
+            std.buf.push(mut keys, key.clone())
+            std.buf.push(mut values, move val)
+            std.json.Value.Object { keys, values }
+        },
+        _ => {
+            let keys = std.buf.new<str>()
+            let values = std.buf.new<std.json.Value>()
+            std.buf.push(mut keys, key.clone())
+            std.buf.push(mut values, move val)
+            std.json.Value.Object { keys, values }
+        },
+    }
+}
+
+priv fn json_obj_has(obj: std.json.Value, key: str) -> bool {
+    std.json.Value.get_view(obj, key).is_some()
+}
+
+priv fn json_obj_get_or_empty(obj: std.json.Value, key: str) -> std.json.Value {
+    let found = std.json.Value.get(obj, key) catch { NotFound { .. } => return json_empty_obj() }
+    if std.json.Value.is_object(found) { found } else { json_empty_obj() }
+}
+
+priv fn merge_opencode_json(
+    existing: Option<str>,
+    base_url: str,
+    models: Vec<str>,
+    default_model: Option<str>,
+) -> str fails { Stop } {
+    let root = if existing is .Some(raw) {
+        if raw.trim().is_empty() {
+            let empty = json_empty_obj()
+            json_obj_set(move empty, "$$schema", std.json.Value.Str { value: "https://opencode.ai/config.json" })
+        } else {
+            let parsed = std.json.Value.parse(raw) catch {
+                e => fail Stop { message: "existing OpenCode config is not valid JSON: $e" },
+            }
+            if !std.json.Value.is_object(parsed) {
+                fail Stop { message: "existing OpenCode config must be a JSON object" }
+            }
+            parsed
+        }
+    } else {
+        let empty = json_empty_obj()
+        json_obj_set(move empty, "$$schema", std.json.Value.Str { value: "https://opencode.ai/config.json" })
+    }
+
+    let models_obj = json_empty_obj()
+    for m in models {
+        let entry = json_empty_obj()
+        let entry = json_obj_set(move entry, "name", std.json.Value.Str { value: m.clone() })
+        models_obj = json_obj_set(move models_obj, m, move entry)
+    }
+
+    let opts_obj = json_empty_obj()
+    let opts_obj = json_obj_set(move opts_obj, "baseURL", std.json.Value.Str { value: base_url.clone() })
+    let opts_obj = json_obj_set(move opts_obj, "apiKey", std.json.Value.Str { value: "none" })
+
+    let provider_obj = json_empty_obj()
+    let provider_obj = json_obj_set(move provider_obj, "name", std.json.Value.Str { value: "llm-cli-router" })
+    let provider_obj = json_obj_set(move provider_obj, "npm", std.json.Value.Str { value: "@ai-sdk/openai-compatible" })
+    let provider_obj = json_obj_set(move provider_obj, "options", move opts_obj)
+    let provider_obj = json_obj_set(move provider_obj, "models", move models_obj)
+
+    let providers_obj = json_obj_get_or_empty(root, "providers")
+    let providers_obj = json_obj_set(move providers_obj, "llm-cli-router", move provider_obj)
+    let root = json_obj_set(move root, "providers", move providers_obj)
+
+    let root = if default_model is .Some(m) {
+        json_obj_set(move root, "model", std.json.Value.Str { value: normalize_router_model(m) })
+    } else if !json_obj_has(root, "model") && models.len() > 0 {
+        json_obj_set(move root, "model", std.json.Value.Str { value: normalize_router_model(models[0]) })
+    } else {
+        root
+    }
+
+    let compact = std.json.Value.encode(root)
+    let pretty = std.json.format_pretty(compact) catch {
+        e => fail Stop { message: "could not format OpenCode JSON: $e" },
+    }
+    "${pretty}\n"
+}
+
+priv fn merge_pi_json(
+    existing: Option<str>,
+    base_url: str,
+    models: Vec<str>,
+) -> str fails { Stop } {
+    let root = if existing is .Some(raw) {
+        if raw.trim().is_empty() {
+            json_empty_obj()
+        } else {
+            let parsed = std.json.Value.parse(raw) catch {
+                e => fail Stop { message: "existing Pi models.json is not valid JSON: $e" },
+            }
+            if !std.json.Value.is_object(parsed) {
+                fail Stop { message: "existing Pi models.json must be a JSON object" }
+            }
+            parsed
+        }
+    } else {
+        json_empty_obj()
+    }
+
+    let items = std.buf.new<std.json.Value>()
+    for m in models {
+        let ctx: u64 = if m.starts_with("claude/") { 200_000 } else { 128_000 }
+        let max_tok: u64 = if m.starts_with("claude/") { 16_384 } else { 8_192 }
+        let row = json_empty_obj()
+        let row = json_obj_set(move row, "id", std.json.Value.Str { value: m.clone() })
+        let row = json_obj_set(move row, "name", std.json.Value.Str { value: m.clone() })
+        let row = json_obj_set(move row, "contextWindow", std.json.Value.from_u64(ctx))
+        let row = json_obj_set(move row, "maxTokens", std.json.Value.from_u64(max_tok))
+        let row = json_obj_set(move row, "reasoning", std.json.Value.Bool { value: false })
+        std.buf.push(mut items, move row)
+    }
+
+    let provider_obj = json_empty_obj()
+    let provider_obj = json_obj_set(move provider_obj, "baseUrl", std.json.Value.Str { value: base_url.clone() })
+    let provider_obj = json_obj_set(move provider_obj, "api", std.json.Value.Str { value: "openai-completions" })
+    let provider_obj = json_obj_set(move provider_obj, "apiKey", std.json.Value.Str { value: "none" })
+    let provider_obj = json_obj_set(move provider_obj, "models", std.json.Value.List { items })
+
+    let providers_obj = json_obj_get_or_empty(root, "providers")
+    let providers_obj = json_obj_set(move providers_obj, "llm-cli-router", move provider_obj)
+    let root = json_obj_set(move root, "providers", move providers_obj)
+
+    let compact = std.json.Value.encode(root)
+    let pretty = std.json.format_pretty(compact) catch {
+        e => fail Stop { message: "could not format Pi models.json: $e" },
+    }
+    "${pretty}\n"
+}
+
+priv fn resolve_router_url(opts: ConfigureOpts) -> str needs { std.sys.Env, std.sys.Fs } {
+    if opts.url is .Some(u) {
+        return normalize_base_url(u)
+    }
+    let cfg_path = if opts.config_path is .Some(p) { p.clone() } else { default_config_path() }
+    let port: u16 = try {
+        let cfg = load_config(cfg_path)?
+        cfg.port ?? 4141
+    } catch {
+        Stop { .. } => 4141,
+    }
+    "http://127.0.0.1:${port}/v1"
+}
+
+priv fn fetch_live_router_models(base_url: str) -> Vec<str>
+    needs { http.HostLookup, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+{
+    let client = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
+    provide { http.Client.Reactor(client) } {
+        try {
+            let req = http.ClientRequest.get("${base_url}/models").with_max_response_bytes(4_194_304)
+            let reply = http.Client.execute(req)?
+            if reply.status != 200 { return [] }
+            let names: Vec<str> = []
+            let rows = std.json.Cursor.new(reply.body).field("data")?
+            while rows.next_elem()? is .Some(row) {
+                let id = row.field("id")?.as_str()?
+                if !id.is_empty() { names.push(id) }
+            }
+            names
+        } catch {
+            _ => [],
+        }
+    }
+}
+
+priv fn write_file_with_dirs(path: str, content: str) needs { std.sys.Fs } fails { Stop } {
+    let parent = std.path.parent(path) catch { NotFound { .. } => "." }
+    std.sys.Fs.make_dir_all(parent) catch {
+        std.sys.IoError { kind, .. } => fail Stop { message: "could not create $parent: $kind" },
+    }
+    std.sys.write_text(path, content) catch {
+        std.sys.IoError { kind, .. } => fail Stop { message: "could not write $path: $kind" },
+    }
+}
+
+priv fn configure_karya(opts: ConfigureOpts, base_url: str) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop }
+{
+    let home = home_dir()
+    let providers_path = std.path.join(home, ".config/karya/providers.yaml")
+    let cache_path = std.path.join(home, ".karya/cache/models/llm-cli-router.json")
+
+    if opts.dry_run {
+        let existing = read_text_opt(providers_path)
+        let preview = upsert_karya_providers_yaml(existing, base_url, opts.model)
+        std.sys.Stdio.eprintln("llm-cli-router: dry-run for Karya ($providers_path)")
+        std.sys.Stdio.eprintln("  command: karya connect llm-cli-router -no-key -url $base_url")
+        std.sys.Stdio.eprintln("")
+        std.sys.Stdio.write_out(std.bytes.of_str(preview)) catch { std.sys.IoError { .. } => () }
+        return 0
+    }
+
+    let used_cli = false
+    let cmd = std.sys.command("karya")
+    std.sys.arg(mut cmd, "connect")
+    std.sys.arg(mut cmd, "llm-cli-router")
+    std.sys.arg(mut cmd, "-no-key")
+    std.sys.arg(mut cmd, "-url")
+    std.sys.arg(mut cmd, base_url.clone())
+    std.sys.timeout(mut cmd, 15_000_000_000u64)
+    let ran = try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.sys.Nonzero { .. } => false,
+    }
+    if ran {
+        used_cli = true
+        if opts.model is .Some(m) {
+            let current = read_text_opt(providers_path) ?? ""
+            let updated = set_karya_default_model(current, m)
+            write_file_with_dirs(providers_path, updated)?
+        }
+    } else {
+        let existing = read_text_opt(providers_path)
+        let updated = upsert_karya_providers_yaml(existing, base_url, opts.model)
+        write_file_with_dirs(providers_path, updated)?
+    }
+
+    let cache_exists = std.sys.Fs.exists(cache_path) catch { std.sys.IoError { .. } => false }
+    if cache_exists {
+        std.sys.Fs.remove(cache_path) catch { std.sys.IoError { .. } => () }
+    }
+
+    if used_cli {
+        std.sys.Stdio.eprintln("llm-cli-router: configured Karya via `karya connect`")
+    } else {
+        std.sys.Stdio.eprintln("llm-cli-router: configured Karya directly (karya CLI not found on PATH)")
+    }
+    std.sys.Stdio.eprintln("  config: $providers_path")
+    std.sys.Stdio.eprintln("  url:    $base_url (noKey: true, dynamic model discovery)")
+    if opts.model is .Some(m) {
+        std.sys.Stdio.eprintln("  model:  ${normalize_router_model(m)}")
+    }
+    if cache_exists {
+        std.sys.Stdio.eprintln("  cache:  cleared $cache_path")
+    }
+    std.sys.Stdio.eprintln("  test:   karya -p \"Reply with: ok\"")
+    0
+}
+
+priv fn configure_opencode(opts: ConfigureOpts, base_url: str) -> u8
+    needs { http.HostLookup, tls.Tls, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks }
+    fails { Stop }
+{
+    let target = std.path.join(home_dir(), ".config/opencode/opencode.json")
+    let live = fetch_live_router_models(base_url)
+    let from_live = live.len() > 0
+    let models = if from_live { live } else { fallback_client_models() }
+    let existing = read_text_opt(target)
+    let rendered = merge_opencode_json(existing, base_url, models, opts.model)?
+
+    if opts.dry_run {
+        std.sys.Stdio.eprintln("llm-cli-router: dry-run for OpenCode ($target)")
+        std.sys.Stdio.write_out(std.bytes.of_str(rendered)) catch { std.sys.IoError { .. } => () }
+        return 0
+    }
+
+    write_file_with_dirs(target, rendered)?
+    std.sys.Stdio.eprintln("llm-cli-router: configured OpenCode")
+    std.sys.Stdio.eprintln("  config: $target")
+    std.sys.Stdio.eprintln("  url:    $base_url")
+    if from_live {
+        std.sys.Stdio.eprintln("  models: ${models.len()} discovered from running router")
+    } else {
+        std.sys.Stdio.eprintln("  models: ${models.len()} starter defaults (start llm-cli-router and re-run to load all live models)")
+    }
+    std.sys.Stdio.eprintln("  test:   opencode --model llm-cli-router/devin/swe-2-flash-medium")
+    0
+}
+
+priv fn configure_pi(opts: ConfigureOpts, base_url: str) -> u8
+    needs { http.HostLookup, tls.Tls, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks }
+    fails { Stop }
+{
+    let target = std.path.join(home_dir(), ".pi/agent/models.json")
+    let live = fetch_live_router_models(base_url)
+    let from_live = live.len() > 0
+    let models = if from_live { live } else { fallback_client_models() }
+    let existing = read_text_opt(target)
+    let rendered = merge_pi_json(existing, base_url, models)?
+
+    if opts.dry_run {
+        std.sys.Stdio.eprintln("llm-cli-router: dry-run for Pi ($target)")
+        std.sys.Stdio.write_out(std.bytes.of_str(rendered)) catch { std.sys.IoError { .. } => () }
+        return 0
+    }
+
+    write_file_with_dirs(target, rendered)?
+    std.sys.Stdio.eprintln("llm-cli-router: configured Pi (pi-coding-agent)")
+    std.sys.Stdio.eprintln("  config: $target")
+    std.sys.Stdio.eprintln("  url:    $base_url")
+    if from_live {
+        std.sys.Stdio.eprintln("  models: ${models.len()} discovered from running router")
+    } else {
+        std.sys.Stdio.eprintln("  models: ${models.len()} starter defaults (start llm-cli-router and re-run to load all live models)")
+    }
+    std.sys.Stdio.eprintln("  test:   pi --offline --list-models llm-cli-router")
+    0
+}
+
+priv fn configure_t3code(opts: ConfigureOpts, base_url: str) -> u8
+    needs { http.HostLookup, tls.Tls, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks }
+    fails { Stop }
+{
+    let rc = configure_opencode(opts, base_url)?
+    std.sys.Stdio.eprintln("")
+    std.sys.Stdio.eprintln("Next in T3 Code:")
+    std.sys.Stdio.eprintln("  1. Open Settings -> Providers -> Add provider -> OpenCode")
+    std.sys.Stdio.eprintln("  2. Add router models such as llm-cli-router/devin/swe-2-flash-medium")
+    rc
+}
+
+priv fn print_configure_usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Usage:")
+    std.sys.Stdio.eprintln("  llm-cli-router configure <client> [options]")
+    std.sys.Stdio.eprintln("")
+    std.sys.Stdio.eprintln("Clients:")
+    std.sys.Stdio.eprintln("  karya       Connect Karya (~/.config/karya/providers.yaml) with dynamic model discovery")
+    std.sys.Stdio.eprintln("  opencode    Add llm-cli-router provider to ~/.config/opencode/opencode.json")
+    std.sys.Stdio.eprintln("  pi          Add llm-cli-router provider to ~/.pi/agent/models.json")
+    std.sys.Stdio.eprintln("  t3code      Configure OpenCode for T3 Code and print the T3 Code provider steps")
+    std.sys.Stdio.eprintln("")
+    std.sys.Stdio.eprintln("Options:")
+    std.sys.Stdio.eprintln("  --url URL       Router base URL (default: http://127.0.0.1:<port>/v1)")
+    std.sys.Stdio.eprintln("  --model MODEL   Default model to set (e.g. devin/swe-2-flash-medium)")
+    std.sys.Stdio.eprintln("  --config PATH   Router config.yaml path (used to read port)")
+    std.sys.Stdio.eprintln("  --dry-run       Print the resulting config without writing files")
+}
+
+priv fn parse_configure_args(args: Vec<str>) -> ConfigureOpts fails { Stop } {
+    if args.len() < 2 {
+        fail Stop { message: "configure requires a client: karya, opencode, pi, or t3code" }
+    }
+    let client = args[1].clone()
+    let url: Option<str> = .None
+    let model: Option<str> = .None
+    let config_path: Option<str> = .None
+    let dry_run = false
+
+    let i: u64 = 2
+    while i < args.len() {
+        let a = args[i]
+        if a == "--url" {
+            if i + 1 >= args.len() { fail Stop { message: "--url requires a value" } }
+            url = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--model" {
+            if i + 1 >= args.len() { fail Stop { message: "--model requires a value" } }
+            model = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--config" {
+            if i + 1 >= args.len() { fail Stop { message: "--config requires a value" } }
+            config_path = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--dry-run" {
+            dry_run = true
+            i += 1
+        } else {
+            fail Stop { message: "unknown configure option '$a'" }
+        }
+    }
+    ConfigureOpts { client, url, model, config_path, dry_run }
+}
+
+priv fn run_configure_command(args: Vec<str>) -> u8
+    needs { http.HostLookup, tls.Tls, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks }
+    fails { Stop }
+{
+    if args.len() < 2 || args[1] == "-h" || args[1] == "--help" || args[1] == "help" {
+        print_configure_usage()
+        return if args.len() < 2 { 2 } else { 0 }
+    }
+    let opts = parse_configure_args(args)?
+    let base_url = resolve_router_url(opts)
+    match opts.client {
+        "karya" => configure_karya(opts, base_url)?,
+        "opencode" => configure_opencode(opts, base_url)?,
+        "pi" => configure_pi(opts, base_url)?,
+        "t3code" => configure_t3code(opts, base_url)?,
+        _ => {
+            print_configure_usage()
+            fail Stop { message: "unknown client '${opts.client}' (use karya, opencode, pi, or t3code)" }
+        },
+    }
+}

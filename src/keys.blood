@@ -99,15 +99,16 @@ priv fn claude_config_dirs() -> Vec<str> needs { std.sys.Env } {
     out
 }
 
-priv fn claude_from_oauth(v: std.json.Value, source: str, client_id: str, scope: str) -> Option<Cred> {
+priv fn claude_from_oauth(v: std.json.Value, source: str, auth_file: str, cred_id: str) -> Option<Cred> {
     let token = jstr(v, "accessToken")
     let refresh = jstr(v, "refreshToken")
     let expires = jnum(v, "expiresAt")
     if token.is_empty() && refresh.is_empty() { return .None }
-    let cid = if client_id.is_empty() { jstr_or(v, "clientId", "") } else { client_id }
+    let cid = jstr_or(v, "clientId", "")
     .Some(Cred {
         auth: "oauth", key: token, refresh, expires_at: expires,
-        client_id: cid, source: source.clone(), scope: scope.clone(),
+        client_id: cid, auth_file: auth_file.clone(), cred_id: cred_id.clone(),
+        source: source.clone(), scope: "",
     })
 }
 
@@ -126,7 +127,7 @@ priv fn load_claude() -> Option<Cred> needs { std.sys.Env, std.sys.Fs, std.sys.P
         if read_text_opt(path) is .Some(text) {
             if parse_json_opt(text) is .Some(root) {
                 if std.json.Value.get_view(root, "claudeAiOauth") is .Some(oa) {
-                    if claude_from_oauth(oa, "file", "", "") is .Some(c) { return .Some(c) }
+                    if claude_from_oauth(oa, "file", path.clone(), "") is .Some(c) { return .Some(c) }
                 }
             }
         }
@@ -155,7 +156,7 @@ priv fn load_claude() -> Option<Cred> needs { std.sys.Env, std.sys.Fs, std.sys.P
         if raw.is_empty() { continue }
         if parse_json_opt(raw) is .Some(root) {
             if std.json.Value.get_view(root, "claudeAiOauth") is .Some(oa) {
-                if claude_from_oauth(oa, "keychain", "", "") is .Some(c) { return .Some(c) }
+                if claude_from_oauth(oa, "keychain", "", svc.clone()) is .Some(c) { return .Some(c) }
             }
         }
     }
@@ -187,9 +188,10 @@ priv fn opencode_console_cred() -> Option<Cred> needs { std.sys.Env, std.sys.Fs 
         let server = ""
         if std.json.Value.get_view(v, "metadata") is .Some(md) { server = jstr(md, "server") }
         if kind == "oauth" && has_nonempty(v, "access") {
+            let issuer = if server.is_empty() { "https://opencode.ai/console" } else { server.clone() }
             return .Some(Cred {
                 auth: "oauth", key: jstr(v, "access"), refresh: jstr(v, "refresh"),
-                expires_at: jnum(v, "expires"), db_path: path, cred_id: id, server,
+                expires_at: jnum(v, "expires"), issuer, db_path: path, cred_id: id, server,
                 source: "sqlite",
             })
         }
@@ -342,10 +344,6 @@ priv fn load_grok() -> Option<Cred> needs { std.sys.Env, std.sys.Fs } {
             if chosen >= 0 {
                 let i = chosen.to_u64()
                 let outer = keys[i].clone()
-                if outer.contains("::") {
-                    let pos = outer.find("::") catch { NotFound {} => 0 }
-                    if pos > 0 { outer = outer[0..pos].clone() }
-                }
                 return grok_from_entry(values[i], outer, file)
             }
         },

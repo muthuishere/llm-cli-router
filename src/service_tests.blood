@@ -1,0 +1,59 @@
+namespace llm_cli_router
+
+test "xml_escape escapes special XML characters" {
+    let got = xml_escape("a&b<c>d\"e'f")
+    assert got == "a&amp;b&lt;c&gt;d&quot;e&apos;f"
+}
+
+test "render_launchd_plist includes binary, config, and optional CLAUDE_CONFIG_DIR" {
+    let with_claude = render_launchd_plist(LaunchdPlistSpec {
+        label: "com.muthuishere.llm-cli-router",
+        binary: "/Users/test/.local/bin/llm-cli-router",
+        config: "/Users/test/.config/llmclirouter/config.yaml",
+        home: "/Users/test",
+        user: "test",
+        logdir: "/Users/test/Library/Logs",
+        claude_dir: .Some("/Users/test/.claude-work"),
+    })
+    assert with_claude.contains("<string>com.muthuishere.llm-cli-router</string>")
+    assert with_claude.contains("<string>/Users/test/.local/bin/llm-cli-router</string>")
+    assert with_claude.contains("<string>/Users/test/.config/llmclirouter/config.yaml</string>")
+    assert with_claude.contains("<key>CLAUDE_CONFIG_DIR</key>")
+    assert with_claude.contains("<string>/Users/test/.claude-work</string>")
+    assert with_claude.contains("<key>RunAtLoad</key>")
+    assert with_claude.contains("<key>KeepAlive</key>")
+
+    let without_claude = render_launchd_plist(LaunchdPlistSpec {
+        label: "com.muthuishere.llm-cli-router",
+        binary: "/usr/local/bin/llm-cli-router",
+        config: "/Users/test/.config/llmclirouter/config.yaml",
+        home: "/Users/test",
+        user: "test",
+        logdir: "/Users/test/Library/Logs",
+        claude_dir: .None,
+    })
+    assert !without_claude.contains("CLAUDE_CONFIG_DIR")
+}
+
+test "render_systemd_unit quotes spaces and includes optional CLAUDE_CONFIG_DIR" {
+    let unit = render_systemd_unit(
+        "/opt/my apps/llm-cli-router",
+        "/home/test/.config/llmclirouter/config.yaml",
+        .Some("/home/test/.claude"),
+    )
+    assert unit.contains("ExecStart=\"/opt/my apps/llm-cli-router\" /home/test/.config/llmclirouter/config.yaml")
+    assert unit.contains("Restart=on-failure")
+    assert unit.contains("Environment=\"CLAUDE_CONFIG_DIR=/home/test/.claude\"")
+    assert unit.contains("WantedBy=default.target")
+}
+
+test "default_config_yaml parses cleanly as YAML config" {
+    let cfg = parse_yaml_config("default.yaml", default_config_yaml()) catch {
+        Stop { .. } => {
+            assert false
+            return
+        },
+    }
+    assert (cfg.port ?? 0) == 4141
+    assert cfg.providers.len() == 4
+}

@@ -4,7 +4,8 @@ Start with the [README](../README.md) for what the project is and how to build a
 
 | Document | What it covers |
 |---|---|
-| [README.md](../README.md) | Overview, status, quick start, config summary, endpoints, tests, limits |
+| [README.md](../README.md) | Overview, status, quick start, background service, config summary, endpoints, tests, limits |
+| [docs/clients/README.md](clients/README.md) | Client configuration guides: [OpenCode](clients/opencode.md), [Karya](clients/karya.md), [Pi](clients/pi.md), [T3 Code](clients/t3code.md) |
 | [SPEC.md](../SPEC.md) | The behaviour contract: decisions, endpoints, rules, config fields, acceptance checks |
 | [HANDOVER.md](../HANDOVER.md) | Current state: what was tested, what is untested, files, next steps |
 | [CONTRIBUTING.md](../CONTRIBUTING.md) | Setup, build/test commands, adding providers or routes, ADR/SPEC expectations, style |

@@ -1,0 +1,384 @@
+/// Per-user background service management (macOS LaunchAgent and Linux systemd user unit).
+namespace llm_cli_router
+
+priv const SERVICE_LABEL: str = "com.muthuishere.llm-cli-router"
+priv const SYSTEMD_UNIT: str = "llm-cli-router.service"
+
+priv fn xml_escape(s: str) -> str {
+    s.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\"", "&quot;")
+        .replace("'", "&apos;")
+}
+
+priv fn systemd_quote(s: str) -> str {
+    let escaped = s.replace("\\", "\\\\").replace("\"", "\\\"")
+    if escaped.contains(" ") || escaped.contains("\t") {
+        "\"$escaped\""
+    } else {
+        escaped
+    }
+}
+
+priv fn default_config_yaml() -> str {
+    let s = ""
+    s.push("# llm-cli-router config.\n")
+    s.push("port: 4141\n")
+    s.push("network: false\n\n")
+    s.push("exclude:\n")
+    s.push("  providers: []\n")
+    s.push("  models: []\n\n")
+    s.push("providers:\n")
+    s.push("  - name: claude\n")
+    s.push("    kind: claude\n")
+    s.push("    models:\n")
+    s.push("      - claude-sonnet-5-5\n")
+    s.push("      - claude-opus-5-5\n")
+    s.push("      - claude-opus-5\n")
+    s.push("      - claude-sonnet-5\n")
+    s.push("      - claude-haiku-5-5\n")
+    s.push("      - claude-haiku-4-5\n")
+    s.push("      - claude-sonnet-4-6\n")
+    s.push("      - claude-opus-4-8\n")
+    s.push("  - name: devin\n")
+    s.push("    kind: devin\n")
+    s.push("    models:\n")
+    s.push("      - swe-2-flash-medium\n")
+    s.push("  - name: opencode\n")
+    s.push("    kind: opencode\n")
+    s.push("  - name: grok\n")
+    s.push("    kind: grok\n")
+    s
+}
+
+priv struct LaunchdPlistSpec {
+    label: str,
+    binary: str,
+    config: str,
+    home: str,
+    user: str,
+    logdir: str,
+    claude_dir: Option<str>,
+}
+
+priv fn render_launchd_plist(spec: LaunchdPlistSpec) -> str {
+    let bin_dir = std.path.parent(spec.binary) catch { NotFound { .. } => "/usr/local/bin" }
+    let path_val = "${bin_dir}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    let out_log = std.path.join(spec.logdir, "llm-cli-router.log")
+    let err_log = std.path.join(spec.logdir, "llm-cli-router.err.log")
+
+    let s = ""
+    s.push("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    s.push("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
+    s.push("<plist version=\"1.0\">\n")
+    s.push("<dict>\n")
+    s.push("  <key>Label</key>\n")
+    s.push("  <string>${xml_escape(spec.label)}</string>\n")
+    s.push("  <key>ProgramArguments</key>\n")
+    s.push("  <array>\n")
+    s.push("    <string>${xml_escape(spec.binary)}</string>\n")
+    s.push("    <string>${xml_escape(spec.config)}</string>\n")
+    s.push("  </array>\n")
+    s.push("  <key>RunAtLoad</key>\n")
+    s.push("  <true/>\n")
+    s.push("  <key>KeepAlive</key>\n")
+    s.push("  <true/>\n")
+    s.push("  <key>ProcessType</key>\n")
+    s.push("  <string>Background</string>\n")
+    s.push("  <key>EnvironmentVariables</key>\n")
+    s.push("  <dict>\n")
+    s.push("    <key>HOME</key>\n")
+    s.push("    <string>${xml_escape(spec.home)}</string>\n")
+    s.push("    <key>USER</key>\n")
+    s.push("    <string>${xml_escape(spec.user)}</string>\n")
+    s.push("    <key>LOGNAME</key>\n")
+    s.push("    <string>${xml_escape(spec.user)}</string>\n")
+    s.push("    <key>PATH</key>\n")
+    s.push("    <string>${xml_escape(path_val)}</string>\n")
+    if spec.claude_dir is .Some(cd) {
+        if !cd.is_empty() {
+            s.push("    <key>CLAUDE_CONFIG_DIR</key>\n")
+            s.push("    <string>${xml_escape(cd)}</string>\n")
+        }
+    }
+    s.push("  </dict>\n")
+    s.push("  <key>StandardOutPath</key>\n")
+    s.push("  <string>${xml_escape(out_log)}</string>\n")
+    s.push("  <key>StandardErrorPath</key>\n")
+    s.push("  <string>${xml_escape(err_log)}</string>\n")
+    s.push("</dict>\n")
+    s.push("</plist>\n")
+    s
+}
+
+priv fn render_systemd_unit(binary: str, config: str, claude_dir: Option<str>) -> str {
+    let s = ""
+    s.push("[Unit]\n")
+    s.push("Description=llm-cli-router local AI CLI gateway\n")
+    s.push("After=network-online.target\n\n")
+    s.push("[Service]\n")
+    s.push("Type=simple\n")
+    s.push("ExecStart=${systemd_quote(binary)} ${systemd_quote(config)}\n")
+    s.push("Restart=on-failure\n")
+    s.push("RestartSec=2\n")
+    if claude_dir is .Some(cd) {
+        if !cd.is_empty() {
+            s.push("Environment=\"CLAUDE_CONFIG_DIR=${cd.replace("\"", "\\\"")}\"\n")
+        }
+    }
+    s.push("\n[Install]\n")
+    s.push("WantedBy=default.target\n")
+    s
+}
+
+priv fn run_cmd(program: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Stop } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a.clone()) }
+    std.sys.timeout(mut cmd, 15_000_000_000u64)
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { kind, .. } => fail Stop { message: "failed to run $program: $kind" },
+        std.sys.Nonzero { .. } => fail Stop { message: "$program exited with a non-zero status" },
+    }
+    out.stdout.trim().clone()
+}
+
+priv fn run_cmd_ignore(program: str, args: Vec<str>) needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a.clone()) }
+    std.sys.timeout(mut cmd, 10_000_000_000u64)
+    let _ = std.sys.Process.run(cmd) catch { _ => return }
+}
+
+priv fn resolve_binary_path() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Stop } {
+    if env_opt("LLM_ROUTER_BIN") is .Some(p) {
+        return std.sys.Fs.resolve(p) catch { std.sys.IoError { .. } => p.clone() }
+    }
+    if std.os.argv0_bytes() is .Some(raw) {
+        let argv0 = raw.to_str() catch { Malformed { .. } => "" }
+        if !argv0.is_empty() {
+            if argv0.contains("/") {
+                return std.sys.Fs.resolve(argv0) catch { std.sys.IoError { .. } => argv0.clone() }
+            }
+            let found = run_cmd("which", [argv0.clone()]) catch { Stop { .. } => "" }
+            if !found.is_empty() {
+                return std.sys.Fs.resolve(found) catch { std.sys.IoError { .. } => found.clone() }
+            }
+        }
+    }
+    let fallback = std.path.join(home_dir(), ".local/bin/llm-cli-router")
+    let exists = std.sys.Fs.exists(fallback) catch { std.sys.IoError { .. } => false }
+    if exists { return fallback }
+    fail Stop { message: "could not determine the llm-cli-router binary path; set LLM_ROUTER_BIN=/path/to/llm-cli-router" }
+}
+
+priv fn ensure_service_config(explicit: Option<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let target = if explicit is .Some(p) {
+        p.clone()
+    } else if env_opt("LLM_ROUTER_CONFIG") is .Some(p) {
+        p.clone()
+    } else {
+        std.path.join(home_dir(), ".config/llmclirouter/config.yaml")
+    }
+    let exists = std.sys.Fs.exists(target) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        if explicit is .Some(_) {
+            fail Stop { message: "config file not found: $target" }
+        }
+        let parent = std.path.parent(target) catch { NotFound { .. } => "." }
+        std.sys.Fs.make_dir_all(parent) catch {
+            std.sys.IoError { kind, .. } => fail Stop { message: "could not create $parent: $kind" },
+        }
+        let local_cfg = read_text_opt("config.yaml")
+        let content = if local_cfg is .Some(c) { c } else { default_config_yaml() }
+        std.sys.write_text(target, content) catch {
+            std.sys.IoError { kind, .. } => fail Stop { message: "could not write $target: $kind" },
+        }
+        std.sys.Stdio.eprintln("llm-cli-router: created default config at $target")
+    }
+    std.sys.Fs.resolve(target) catch { std.sys.IoError { .. } => target.clone() }
+}
+
+priv fn service_install(explicit_config: Option<str>) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop }
+{
+    let home = home_dir()
+    let binary = resolve_binary_path()?
+    let config = ensure_service_config(explicit_config)?
+    let claude_dir = env_opt("CLAUDE_CONFIG_DIR")
+
+    if std.os.macos() {
+        let user = env_opt("USER") ?? env_opt("LOGNAME") ?? "user"
+        let agents_dir = std.path.join(home, "Library/LaunchAgents")
+        let logdir = std.path.join(home, "Library/Logs")
+        std.sys.Fs.make_dir_all(agents_dir) catch {
+            std.sys.IoError { kind, .. } => fail Stop { message: "could not create $agents_dir: $kind" },
+        }
+        std.sys.Fs.make_dir_all(logdir) catch {
+            std.sys.IoError { kind, .. } => fail Stop { message: "could not create $logdir: $kind" },
+        }
+        let plist_path = std.path.join(agents_dir, "${SERVICE_LABEL}.plist")
+        let plist = render_launchd_plist(LaunchdPlistSpec {
+            label: SERVICE_LABEL,
+            binary: binary.clone(),
+            config: config.clone(),
+            home: home.clone(),
+            user,
+            logdir: logdir.clone(),
+            claude_dir,
+        })
+        std.sys.write_text(plist_path, plist) catch {
+            std.sys.IoError { kind, .. } => fail Stop { message: "could not write $plist_path: $kind" },
+        }
+        let uid = run_cmd("id", ["-u"])?
+        let domain = "gui/$uid"
+        let target = "${domain}/${SERVICE_LABEL}"
+        run_cmd_ignore("launchctl", ["bootout", target.clone()])
+        let _ = run_cmd("launchctl", ["bootstrap", domain.clone(), plist_path.clone()])?
+        let _ = run_cmd("launchctl", ["enable", target.clone()])?
+        std.sys.Stdio.eprintln("llm-cli-router: installed macOS LaunchAgent ($SERVICE_LABEL)")
+        std.sys.Stdio.eprintln("  binary: $binary")
+        std.sys.Stdio.eprintln("  config: $config")
+        std.sys.Stdio.eprintln("  plist:  $plist_path")
+        std.sys.Stdio.eprintln("  logs:   ${logdir}/llm-cli-router.err.log")
+        return 0
+    }
+
+    if std.os.linux() {
+        let unit_dir = std.path.join(home, ".config/systemd/user")
+        std.sys.Fs.make_dir_all(unit_dir) catch {
+            std.sys.IoError { kind, .. } => fail Stop { message: "could not create $unit_dir: $kind" },
+        }
+        let unit_path = std.path.join(unit_dir, SYSTEMD_UNIT)
+        let unit = render_systemd_unit(binary, config, claude_dir)
+        std.sys.write_text(unit_path, unit) catch {
+            std.sys.IoError { kind, .. } => fail Stop { message: "could not write $unit_path: $kind" },
+        }
+        let _ = run_cmd("systemctl", ["--user", "daemon-reload"])?
+        let _ = run_cmd("systemctl", ["--user", "enable", "--now", SYSTEMD_UNIT.clone()])?
+        std.sys.Stdio.eprintln("llm-cli-router: installed systemd user service ($SYSTEMD_UNIT)")
+        std.sys.Stdio.eprintln("  binary: $binary")
+        std.sys.Stdio.eprintln("  config: $config")
+        std.sys.Stdio.eprintln("  unit:   $unit_path")
+        std.sys.Stdio.eprintln("  logs:   journalctl --user -u llm-cli-router -f")
+        return 0
+    }
+
+    fail Stop { message: "service install is supported on macOS (launchd) and Linux (systemd --user)" }
+}
+
+priv fn service_uninstall() -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop }
+{
+    let home = home_dir()
+    if std.os.macos() {
+        let uid = run_cmd("id", ["-u"])?
+        let target = "gui/${uid}/${SERVICE_LABEL}"
+        run_cmd_ignore("launchctl", ["bootout", target])
+        let plist_path = std.path.join(home, "Library/LaunchAgents/${SERVICE_LABEL}.plist")
+        let exists = std.sys.Fs.exists(plist_path) catch { std.sys.IoError { .. } => false }
+        if exists {
+            std.sys.Fs.remove(plist_path) catch {
+                std.sys.IoError { kind, .. } => fail Stop { message: "could not remove $plist_path: $kind" },
+            }
+        }
+        std.sys.Stdio.eprintln("llm-cli-router: uninstalled macOS LaunchAgent ($SERVICE_LABEL)")
+        return 0
+    }
+
+    if std.os.linux() {
+        run_cmd_ignore("systemctl", ["--user", "disable", "--now", SYSTEMD_UNIT.clone()])
+        let unit_path = std.path.join(home, ".config/systemd/user/${SYSTEMD_UNIT}")
+        let exists = std.sys.Fs.exists(unit_path) catch { std.sys.IoError { .. } => false }
+        if exists {
+            std.sys.Fs.remove(unit_path) catch {
+                std.sys.IoError { kind, .. } => fail Stop { message: "could not remove $unit_path: $kind" },
+            }
+        }
+        run_cmd_ignore("systemctl", ["--user", "daemon-reload"])
+        std.sys.Stdio.eprintln("llm-cli-router: uninstalled systemd user service ($SYSTEMD_UNIT)")
+        return 0
+    }
+
+    fail Stop { message: "service uninstall is supported on macOS (launchd) and Linux (systemd --user)" }
+}
+
+priv fn service_status() -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop }
+{
+    let home = home_dir()
+    if std.os.macos() {
+        let plist_path = std.path.join(home, "Library/LaunchAgents/${SERVICE_LABEL}.plist")
+        let installed = std.sys.Fs.exists(plist_path) catch { std.sys.IoError { .. } => false }
+        if !installed {
+            std.sys.Stdio.eprintln("llm-cli-router: service not installed ($plist_path not found)")
+            return 1
+        }
+        let uid = run_cmd("id", ["-u"])?
+        let target = "gui/${uid}/${SERVICE_LABEL}"
+        let info = run_cmd("launchctl", ["print", target]) catch { Stop { .. } => "" }
+        if info.contains("state = running") {
+            std.sys.Stdio.eprintln("llm-cli-router: service running ($SERVICE_LABEL)")
+            return 0
+        }
+        std.sys.Stdio.eprintln("llm-cli-router: service installed ($plist_path) but not running")
+        return 1
+    }
+
+    if std.os.linux() {
+        let unit_path = std.path.join(home, ".config/systemd/user/${SYSTEMD_UNIT}")
+        let installed = std.sys.Fs.exists(unit_path) catch { std.sys.IoError { .. } => false }
+        if !installed {
+            std.sys.Stdio.eprintln("llm-cli-router: service not installed ($unit_path not found)")
+            return 1
+        }
+        let state = run_cmd("systemctl", ["--user", "is-active", SYSTEMD_UNIT.clone()]) catch { Stop { .. } => "inactive" }
+        std.sys.Stdio.eprintln("llm-cli-router: service $state ($SYSTEMD_UNIT)")
+        return if state == "active" { 0 } else { 1 }
+    }
+
+    fail Stop { message: "service status is supported on macOS (launchd) and Linux (systemd --user)" }
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Usage:")
+    std.sys.Stdio.eprintln("  llm-cli-router [config.yaml]            Run the gateway in the foreground")
+    std.sys.Stdio.eprintln("  llm-cli-router service install [cfg]    Install and start as a user background service")
+    std.sys.Stdio.eprintln("  llm-cli-router service uninstall        Stop and remove the user background service")
+    std.sys.Stdio.eprintln("  llm-cli-router service status           Show background service status")
+    std.sys.Stdio.eprintln("  llm-cli-router configure <client>       Auto-configure karya, opencode, pi, or t3code")
+    std.sys.Stdio.eprintln("")
+    std.sys.Stdio.eprintln("Aliases: install-service, uninstall-service, service-status")
+}
+
+priv fn run_service_command(args: Vec<str>) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop }
+{
+    let first = args[0].clone()
+    if first == "install-service" {
+        let cfg: Option<str> = if args.len() > 1 { .Some(args[1].clone()) } else { .None }
+        return service_install(cfg)?
+    }
+    if first == "uninstall-service" {
+        return service_uninstall()?
+    }
+    if first == "service-status" {
+        return service_status()?
+    }
+    if args.len() < 2 {
+        print_usage()
+        fail Stop { message: "service requires a subcommand: install, uninstall, or status" }
+    }
+    let sub = args[1].clone()
+    if sub == "install" {
+        let cfg: Option<str> = if args.len() > 2 { .Some(args[2].clone()) } else { .None }
+        service_install(cfg)?
+    } else if sub == "uninstall" {
+        service_uninstall()?
+    } else if sub == "status" {
+        service_status()?
+    } else {
+        print_usage()
+        fail Stop { message: "unknown service subcommand '$sub' (use install, uninstall, or status)" }
+    }
+}

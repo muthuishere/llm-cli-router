@@ -1,0 +1,102 @@
+namespace llm_cli_router
+
+test "normalize_base_url appends /v1 when path is omitted and strips trailing slash" {
+    assert normalize_base_url("http://127.0.0.1:4141") == "http://127.0.0.1:4141/v1"
+    assert normalize_base_url("http://127.0.0.1:4141/") == "http://127.0.0.1:4141/v1"
+    assert normalize_base_url("http://127.0.0.1:4141/v1/") == "http://127.0.0.1:4141/v1"
+    assert normalize_base_url("http://127.0.0.1:4141/api/v1") == "http://127.0.0.1:4141/api/v1"
+}
+
+test "normalize_router_model adds prefix once" {
+    assert normalize_router_model("devin/swe-2-flash-medium") == "llm-cli-router/devin/swe-2-flash-medium"
+    assert normalize_router_model("llm-cli-router/devin/swe-2-flash-medium") == "llm-cli-router/devin/swe-2-flash-medium"
+}
+
+test "upsert_karya_providers_yaml creates clean config when empty" {
+    let out = upsert_karya_providers_yaml(.None, "http://127.0.0.1:4141/v1", .Some("devin/swe-2-flash-medium"))
+    assert out.contains("model: llm-cli-router/devin/swe-2-flash-medium\n")
+    assert out.contains("providers:\n  llm-cli-router:\n    baseURL: http://127.0.0.1:4141/v1\n    noKey: true\n")
+}
+
+test "upsert_karya_providers_yaml preserves secrets and other providers" {
+    let existing = "model: anthropic/claude-sonnet-4-5\nproviders:\n    other:\n        baseURL: https://example.com/v1\n    llm-cli-router:\n        baseURL: http://127.0.0.1:9999/v1\n        noKey: false\nsecrets:\n    ANTHROPIC_API_KEY: sec:ANTHROPIC_API_KEY\n"
+    let out = upsert_karya_providers_yaml(.Some(existing), "http://127.0.0.1:4141/v1", .Some("devin/swe-2-flash-medium"))
+    assert out.contains("model: llm-cli-router/devin/swe-2-flash-medium\n")
+    assert out.contains("other:\n        baseURL: https://example.com/v1\n")
+    assert out.contains("llm-cli-router:\n      baseURL: http://127.0.0.1:4141/v1\n      noKey: true\n")
+    assert !out.contains("9999")
+    assert out.contains("ANTHROPIC_API_KEY: sec:ANTHROPIC_API_KEY")
+}
+
+test "merge_opencode_json preserves existing keys and merges llm-cli-router provider" {
+    let existing = "{\"theme\":\"dark\",\"providers\":{\"other\":{\"name\":\"Other\"}}}"
+    let out = merge_opencode_json(
+        .Some(existing),
+        "http://127.0.0.1:4141/v1",
+        ["devin/swe-2-flash-medium", "claude/claude-sonnet-5-5"],
+        .Some("devin/swe-2-flash-medium"),
+    ) catch {
+        Stop { .. } => {
+            assert false
+            return
+        },
+    }
+    let parsed = std.json.Value.parse(out) catch {
+        std.json.Bad { .. } => {
+            assert false
+            return
+        },
+    }
+    assert jstr(parsed, "theme") == "dark"
+    assert jstr(parsed, "model") == "llm-cli-router/devin/swe-2-flash-medium"
+    let providers = std.json.Value.get(parsed, "providers") catch {
+        NotFound { .. } => {
+            assert false
+            return
+        },
+    }
+    assert std.json.Value.get_view(providers, "other").is_some()
+    let router = std.json.Value.get(providers, "llm-cli-router") catch {
+        NotFound { .. } => {
+            assert false
+            return
+        },
+    }
+    assert jstr(router, "npm") == "@ai-sdk/openai-compatible"
+}
+
+test "merge_pi_json preserves other providers and writes openai-completions entry" {
+    let existing = "{\"providers\":{\"local\":{\"baseUrl\":\"http://127.0.0.1:11434/v1\"}}}"
+    let out = merge_pi_json(
+        .Some(existing),
+        "http://127.0.0.1:4141/v1",
+        ["devin/swe-2-flash-medium", "claude/claude-sonnet-5-5"],
+    ) catch {
+        Stop { .. } => {
+            assert false
+            return
+        },
+    }
+    let parsed = std.json.Value.parse(out) catch {
+        std.json.Bad { .. } => {
+            assert false
+            return
+        },
+    }
+    let providers = std.json.Value.get(parsed, "providers") catch {
+        NotFound { .. } => {
+            assert false
+            return
+        },
+    }
+    assert std.json.Value.get_view(providers, "local").is_some()
+    let router = std.json.Value.get(providers, "llm-cli-router") catch {
+        NotFound { .. } => {
+            assert false
+            return
+        },
+    }
+    assert jstr(router, "baseUrl") == "http://127.0.0.1:4141/v1"
+    assert jstr(router, "api") == "openai-completions"
+    assert jstr(router, "apiKey") == "none"
+}
